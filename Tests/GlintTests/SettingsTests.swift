@@ -157,4 +157,12 @@ final class SettingsTests: XCTestCase {
         let still = CaptureItem(id: UUID(), createdAt: Date(), title: "Shot", filename: "Shot.png", kind: .image)
         XCTAssertNotNil(AppDelegate.screenshotFormat(for: still, source: URL(fileURLWithPath: "/tmp/Shot.png")))
     }
+
+    func testAccessGuideSitsUnderTheListAndStaysOnScreen() {
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 950), card = CGSize(width: 440, height: 100)
+        let below = AccessGuide.origin(for: card, below: CGRect(x: 400, y: 300, width: 715, height: 600), in: screen)
+        XCTAssertEqual(below, CGPoint(x: 645, y: 190))
+        // no room under the window or beside its right edge
+        XCTAssertEqual(AccessGuide.origin(for: card, below: CGRect(x: 1200, y: 20, width: 715, height: 600), in: screen), CGPoint(x: 1072, y: 10))
+    }
 }
