@@ -106,8 +106,7 @@ struct VideoActivity {
             previous = sample
         }
         mouse = (movements + project.clicks.map(\.time)).sorted()
-        // shift held on its own types nothing
-        typing = project.keystrokes.filter { !$0.isShortcut && $0.text != KeystrokeLog.symbols(.shift) }
+        typing = project.keystrokes.filter { !$0.isShortcut && !$0.isModifiers }
     }
 
     func cursorOpacity(at time: Double, edits: VideoEdits) -> Double {

@@ -295,13 +295,17 @@ final class RecordingTests: XCTestCase {
         log.change(to: [.option, .capsLock], pressedAt: 5, releasedAt: 5)
         log.change(to: [], pressedAt: nil, releasedAt: 9)
         XCTAssertEqual(log.entries, [.init(time: 1, text: "⌥", releaseTime: 9)])
-        XCTAssertEqual(log.shown(at: 10, onlyShortcuts: true)?.text, "⌥")
-        XCTAssertNil(log.shown(at: 11.1, onlyShortcuts: true))
+        XCTAssertNil(log.shown(at: 9.2, onlyShortcuts: true))
 
         // shift alone is typing, not a shortcut
         log.change(to: .shift, pressedAt: 12, releasedAt: 12)
         XCTAssertNil(log.shown(at: 12, onlyShortcuts: true))
         XCTAssertEqual(log.shown(at: 12, onlyShortcuts: false)?.text, "⇧")
+
+        // letting go of one keeps the other
+        log.change(to: [.shift, .command], pressedAt: 13, releasedAt: 13)
+        log.change(to: .command, pressedAt: 14, releasedAt: 14)
+        XCTAssertEqual(log.shown(at: 20, onlyShortcuts: true)?.text, "⌘")
     }
 
     func testModifierUsedInAShortcutDoesNotReturn() {

@@ -20,9 +20,11 @@ struct KeystrokeLog {
         guard flags != modifiers else { return }
         let previous = modifiers
         modifiers = flags
+        let added = !flags.subtracting(previous).isEmpty
         // a key already used in a shortcut does not come back on its own
-        if flags.subtracting(previous).isEmpty { release(at: end); return }
-        guard let time else { return }
+        let shows = !flags.isEmpty && (added || held != nil)
+        if !added { release(at: end) }
+        guard shows, let time else { return }
         release(at: time)
         held = .init(time: time, text: Self.symbols(flags), isShortcut: Self.isShortcut(flags))
     }
