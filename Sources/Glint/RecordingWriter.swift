@@ -200,8 +200,9 @@ final class RecordingWriter: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptu
             writer.startSession(atSourceTime: .zero)
             timeline.origin = hostTime
         }
-        guard let time = timeline.presentationTime(for: hostTime) else { return }
-        append(sample, time: time, to: videoInput, video: true)
+        // a frame drawn just before the start can arrive after it, and a still screen sends no other
+        guard let time = timeline.presentationTime(for: max(hostTime, timeline.origin ?? hostTime)) else { return }
+        append(sample, time: lastVideoSample == nil ? time : max(time, lastVideoTime + 1 / 600), to: videoInput, video: true)
         if failure == nil, lastVideoSample != nil, let origin = timeline.origin {
             startWaiters.forEach { $0.resume(returning: origin) }
             startWaiters.removeAll()

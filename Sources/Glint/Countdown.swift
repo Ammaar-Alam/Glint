@@ -4,12 +4,12 @@ import SwiftUI
 // dims the screen and counts down in the middle of what is about to be captured
 @MainActor
 enum Countdown {
-    // false when it was canceled, area is in screen coordinates and falls back to the pointer's screen
+    // false when it was canceled, area is in screen coordinates and its middle can be off every screen
     static func run(seconds: Int, over area: CGRect?) async -> Bool {
         guard seconds > 0 else { return !Task.isCancelled }
         let center = area.map { CGPoint(x: $0.midX, y: $0.midY) } ?? NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main else { return !Task.isCancelled }
-        let middle = area == nil ? CGPoint(x: screen.frame.midX, y: screen.frame.midY) : center
+        let middle = area != nil && screen.frame.contains(center) ? center : CGPoint(x: screen.frame.midX, y: screen.frame.midY)
 
         let model = CountdownModel(seconds: seconds)
         let ticking = Task {

@@ -90,13 +90,13 @@ final class RecordingController {
                 Task { @MainActor in self?.project?.cameraStartTime = time; self?.project?.cameraFile = "camera.mov" }
             }
             // nothing starts listening or watching after a cancel
-            if canceled { throw CancellationError() }
+            if canceled || Task.isCancelled { throw CancellationError() }
             if let camera = session.camera {
                 await Task.detached(priority: .userInitiated) { camera.startRunning() }.value
                 output.setCameraClock(camera.synchronizationClock)
                 guard camera.isRunning else { throw GlintError.message("The camera couldn’t be started. Check that another app isn’t using it.") }
             }
-            if canceled { throw CancellationError() }
+            if canceled || Task.isCancelled { throw CancellationError() }
             try await session.stream.startCapture()
             guard await countedDown else { throw CancellationError() }
             let origin = try await output.start(at: Self.hostTime)

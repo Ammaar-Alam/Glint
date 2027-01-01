@@ -138,6 +138,9 @@ final class RecordingTests: XCTestCase {
         try await Self.enqueue(writer, type: .audio) { try Self.audio(at: 101, sampleRate: 48000, channels: 2) }
         let origin = try await writer.start(at: 103)
         XCTAssertEqual(origin, 103, accuracy: 0.001)
+        // drawn just before the start and delivered just after it
+        try await Self.enqueue(writer, type: .screen) { try Self.frame(at: 102.99) }
+        try await Self.enqueue(writer, type: .screen) { try Self.frame(at: 103) }
         let result = try await writer.finish(at: 105)
         XCTAssertEqual(result.duration, 2, accuracy: 0.001)
         let asset = AVURLAsset(url: directory.appendingPathComponent("screen.mov"))
@@ -145,6 +148,12 @@ final class RecordingTests: XCTestCase {
         XCTAssertEqual(duration, 2, accuracy: 0.05)
         let first = try await AVAssetImageGenerator(asset: asset).image(at: .zero)
         XCTAssertEqual(first.actualTime.seconds, 0, accuracy: 0.05)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let reader = try AVAssetReader(asset: asset), frames = AVAssetReaderTrackOutput(track: try XCTUnwrap(tracks.first), outputSettings: nil)
+        reader.add(frames); reader.startReading()
+        var times: [Double] = []
+        while let sample = frames.copyNextSampleBuffer() { if sample.numSamples > 0 { times.append(sample.presentationTimeStamp.seconds) } }
+        XCTAssertEqual(times.sorted().prefix(3).map { ($0 * 600).rounded() }, [0, 1, 2])
     }
 
     func testWriterEncodesSeparateAudioTracksAndHoldsFinalFrame() async throws {
