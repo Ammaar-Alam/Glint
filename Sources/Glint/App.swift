@@ -114,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] notification in
             MainActor.assumeIsolated {
                 guard let window = notification.object as? NSWindow else { return }
+                if window === self?.onboardingWindow { self?.accessGuide.close() }
                 self?.editors.removeAll { $0.window === window }
                 if let card = self?.editedCards.removeValue(forKey: ObjectIdentifier(window)) {
                     card.closed = true
@@ -720,10 +721,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private var onboardingWindow: NSWindow?
+    private let accessGuide = AccessGuide()
 
     func showOnboarding() {
-        if onboardingWindow == nil {
-            let window = makeWindow(title: "Welcome to Glint", size: NSSize(width: 520, height: 560), root: OnboardingView(
+        // starts over at whatever is missing now
+        if onboardingWindow?.isVisible != true {
+            let window = makeWindow(title: "Welcome to Glint", size: NSSize(width: 440, height: 400), root: OnboardingView(
+                allow: { [weak self] in self?.accessGuide.show($0) { [weak self] in self?.showOnboarding() } },
                 relaunch: { [weak self] in self?.relaunch() },
                 finish: { [weak self] in
                     UserDefaults.standard.set(true, forKey: "onboarded")
@@ -783,6 +787,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startRecording(_ options: RecordingOptions, target: CaptureSelection) {
         guard terminationTask == nil, recorder.state == .idle, recordingTask == nil, !capture.isCapturing else { return }
+        if options.showsKeystrokes, !AXIsProcessTrusted() { showOnboarding(); return }
         recordingOptions = options
         recordingTarget = target
         recordingHiddenWindows = hideCaptureWindows()
