@@ -330,8 +330,12 @@ final class RecordingTests: XCTestCase {
         log.change(to: [], pressedAt: 2, releasedAt: 2)
         log.change(to: .command, pressedAt: 5, releasedAt: 5)
         log.change(to: [.command, .shift], pressedAt: 5.1, releasedAt: 5.1)
-        log.dropHeld()
+        var clicked = log
+        log.end(at: 6, stopShortcut: "⇧⌘R")
         XCTAssertEqual(log.entries.map(\.text), ["⌥"])
+        // stopping with the mouse keeps what was held
+        clicked.end(at: 6, stopShortcut: nil)
+        XCTAssertEqual(clicked.entries.last, .init(time: 5.1, text: "⇧⌘", releaseTime: 6))
     }
 
     func testModifiersPressedWhileBlockedStayOut() {

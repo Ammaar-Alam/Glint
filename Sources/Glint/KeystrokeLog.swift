@@ -27,9 +27,10 @@ struct KeystrokeLog {
         held = .init(time: time, text: Self.symbols(flags), isShortcut: Self.isShortcut(flags))
     }
 
-    // the modifiers down when recording stops belong to the shortcut that stopped it
-    mutating func dropHeld() {
-        var start = held?.time
+    // modifiers down when recording stops are left out when they belong to the shortcut that stops it
+    mutating func end(at time: Double, stopShortcut: String?) {
+        guard let last = held, stopShortcut?.hasPrefix(last.text) == true else { release(at: time); return }
+        var start: Double? = last.time
         held = nil
         while let time = start, let last = entries.last, last.releaseTime == time {
             entries.removeLast()

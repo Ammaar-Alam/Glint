@@ -200,7 +200,7 @@ final class RecordingController {
         elapsed = timeline.elapsed(at: end)
         state = .stopping
         removeEventMonitors()
-        keys.dropHeld()
+        keys.end(at: elapsed, stopShortcut: stopShortcut()?.label)
         timer?.invalidate(); timer = nil; microphoneLevel = 0
         var stoppingError: Error?
         do { try await stream?.stopCapture() } catch { stoppingError = error }
