@@ -457,7 +457,7 @@ private struct KeysPanel: View {
             }
             .padding(.vertical, 6)
             SegmentRow(title: "Style", selection: model.binding(\.keystrokeStyle, fallback: .dark), options: VideoKeyStyle.allCases)
-            SliderRow(title: "Size", value: model.binding(\.keystrokeScale, fallback: 1), range: 0.5...2) { String(format: "%.1f×", $0) }
+            SliderRow(title: "Size", value: model.binding(\.keystrokeScale, fallback: 1), range: KeyLabel.scales) { String(format: "%.1f×", $0) }
         }
     }
 }

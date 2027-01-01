@@ -10,11 +10,17 @@ import ScreenCaptureKit
 final class RecordingController {
     private(set) var state: RecordingState = .idle
     private(set) var elapsed: TimeInterval = 0
-    private(set) var countdownRemaining = 0
+    private(set) var counting = false
     private(set) var microphoneLevel: Double = 0
+    // follows a recorded window as it moves
+    private(set) var captureRect = CGRect.zero
+    private(set) var clicks: [VideoClick] = []
+    private(set) var keys = KeystrokeLog()
     private(set) var lastWarning: String?
     private(set) var lastRecordingURL: URL?
     var onFailure: ((Error) -> Void)?
+    // pressing it ends the recording, so it stays out of the video
+    @ObservationIgnored var stopShortcut: () -> KeyboardShortcut? = { nil }
 
     @ObservationIgnored private var stream: SCStream?
     @ObservationIgnored private var writer: RecordingWriter?
@@ -23,14 +29,11 @@ final class RecordingController {
     @ObservationIgnored private var options = RecordingOptions()
     @ObservationIgnored private var project: VideoProject?
     @ObservationIgnored private var timeline = RecordingTimeline()
-    @ObservationIgnored private var captureRect = CGRect.zero
     @ObservationIgnored private var isWindowCapture = false
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var globalMonitor: Any?
     @ObservationIgnored private var localMonitor: Any?
     @ObservationIgnored private var cursorSamples: [VideoCursorSample] = []
-    @ObservationIgnored private var clicks: [VideoClick] = []
-    @ObservationIgnored private var keystrokes: [VideoKeystroke] = []
     @ObservationIgnored private var lastCheckpoint = 0.0
     @ObservationIgnored private var preparationError: Error?
     private let metadataQueue = DispatchQueue(label: "Glint.recording.metadata", qos: .utility)
@@ -40,9 +43,9 @@ final class RecordingController {
         guard (1...120).contains(options.framesPerSecond), (320...7680).contains(options.maximumDimension),
               (0...10).contains(options.countdown) else { throw GlintError.message("Choose a supported recording quality and countdown.") }
         state = .preparing
-        elapsed = 0; countdownRemaining = 0; microphoneLevel = 0; lastWarning = nil
+        elapsed = 0; microphoneLevel = 0; lastWarning = nil
         self.options = options
-        timeline = RecordingTimeline(); cursorSamples = []; clicks = []; keystrokes = []; lastCheckpoint = 0
+        timeline = RecordingTimeline(); cursorSamples = []; clicks = []; keys = KeystrokeLog(); lastCheckpoint = 0
         preparationError = nil
         do {
             guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
@@ -54,42 +57,17 @@ final class RecordingController {
                 throw GlintError.message("Showing keystrokes requires Accessibility access. Allow Glint in System Settings → Privacy & Security → Accessibility, or turn off Show Keys.")
             }
             try Task.checkCancellation()
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            let selection = try selectContent(content, target: target)
-            captureRect = selection.rect
-            if case .window = target { isWindowCapture = true } else { isWindowCapture = false }
-            let config = SCStreamConfiguration()
-            let size = Self.outputSize(for: selection.rect.size, scale: Double(selection.filter.pointPixelScale), maximumDimension: options.maximumDimension)
-            config.width = Int(size.width); config.height = Int(size.height)
-            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(options.framesPerSecond))
-            config.queueDepth = 5; config.pixelFormat = kCVPixelFormatType_32BGRA
-            config.colorSpaceName = CGColorSpace.sRGB
-            config.showsCursor = false; config.showMouseClicks = false
-            config.capturesAudio = options.capturesSystemAudio
-            config.captureMicrophone = options.capturesMicrophone
-            config.microphoneCaptureDeviceID = options.microphoneDeviceID
-            config.sampleRate = 48000; config.channelCount = 2
-            config.excludesCurrentProcessAudio = true
-            config.ignoreShadowsSingleWindow = true
-            config.shouldBeOpaque = true
-            config.scalesToFit = true
-            if let sourceRect = selection.sourceRect { config.sourceRect = sourceRect }
-
             let folder = try Self.recordingsDirectory().appendingPathComponent(UUID().uuidString + ".glintvideo", isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             directory = folder
-            try Data().write(to: folder.appendingPathComponent("recording-in-progress"))
-            var initialProject = VideoProject(duration: 0.1, width: config.width, height: config.height, frameRate: options.framesPerSecond)
-            initialProject.edits.showsCursor = options.showsCursor
-            initialProject.edits.showsClicks = options.showsClicks
-            initialProject.edits.showsKeystrokes = options.showsKeystrokes
-            initialProject.edits.keystrokesOnlyShortcuts = options.keystrokesOnlyShortcuts
-            initialProject.edits.showsCamera = options.capturesCamera
-            initialProject.edits.maximumDimension = min(3840, options.maximumDimension)
-            project = initialProject
-            try initialProject.save(to: folder)
-            let output = try RecordingWriter(directory: folder, width: config.width, height: config.height, options: options)
+            // the countdown shows at once, everything slow gets ready behind it
+            counting = options.countdown > 0
+            async let countedDown = countDown(over: target.screenFrame)
+            let session = try await Self.makeSession(options: options, target: target, folder: folder)
+            captureRect = session.rect; project = session.project
+            stream = session.stream; cameraSession = session.camera
+            let output = session.writer
             writer = output
+            if case .window = target { isWindowCapture = true } else { isWindowCapture = false }
             output.onFailure = { [weak self] error in
                 Task { @MainActor in
                     guard let self else { return }
@@ -100,7 +78,8 @@ final class RecordingController {
             }
             output.onWindowFrame = { [weak self] rect in
                 Task { @MainActor in
-                    if self?.isWindowCapture == true, rect.width > 0, rect.height > 0 { self?.captureRect = rect }
+                    guard let self, self.isWindowCapture, rect.width > 0, rect.height > 0, rect != self.captureRect else { return }
+                    self.captureRect = rect
                 }
             }
             output.onAudioLevel = { [weak self] level in
@@ -109,25 +88,14 @@ final class RecordingController {
             output.onCameraStartTime = { [weak self] time in
                 Task { @MainActor in self?.project?.cameraStartTime = time; self?.project?.cameraFile = "camera.mov" }
             }
-            let capture = SCStream(filter: selection.filter, configuration: config, delegate: output)
-            stream = capture
-            try capture.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
-            if options.capturesSystemAudio { try capture.addStreamOutput(output, type: .audio, sampleHandlerQueue: output.queue) }
-            if options.capturesMicrophone { try capture.addStreamOutput(output, type: .microphone, sampleHandlerQueue: output.queue) }
-            if options.capturesCamera { cameraSession = try Self.makeCameraSession(options: options, delegate: output) }
-            for value in stride(from: options.countdown, through: 1, by: -1) {
-                countdownRemaining = value
-                try await Task.sleep(for: .seconds(1))
+            if let camera = session.camera {
+                await Task.detached(priority: .userInitiated) { camera.startRunning() }.value
+                output.setCameraClock(camera.synchronizationClock)
+                guard camera.isRunning else { throw GlintError.message("The camera couldn’t be started. Check that another app isn’t using it.") }
             }
-            countdownRemaining = 0
-            try Task.checkCancellation()
-            if let session = cameraSession {
-                await Task.detached(priority: .userInitiated) { session.startRunning() }.value
-                output.setCameraClock(session.synchronizationClock)
-                guard session.isRunning else { throw GlintError.message("The camera couldn’t be started. Check that another app isn’t using it.") }
-            }
-            try await capture.startCapture()
-            let origin = try await output.waitForFirstFrame()
+            try await session.stream.startCapture()
+            guard await countedDown else { throw CancellationError() }
+            let origin = try await output.start(at: Self.hostTime)
             try Task.checkCancellation()
             if let preparationError { throw preparationError }
             timeline.origin = origin
@@ -144,6 +112,61 @@ final class RecordingController {
             state = .idle
             throw error
         }
+    }
+
+    private func countDown(over area: CGRect) async -> Bool {
+        defer { counting = false }
+        return await Countdown.run(seconds: options.countdown, over: area)
+    }
+
+    private struct Session {
+        let rect: CGRect
+        let project: VideoProject
+        let writer: RecordingWriter
+        let stream: SCStream
+        let camera: AVCaptureSession?
+    }
+
+    // waking the encoder and the audio system takes hundreds of milliseconds, so it stays off the main thread
+    private nonisolated static func makeSession(options: RecordingOptions, target: CaptureSelection, folder: URL) async throws -> Session {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let selection = try selectContent(content, target: target, hideDesktop: options.hideDesktop)
+        let config = SCStreamConfiguration()
+        let size = outputSize(for: selection.rect.size, scale: Double(selection.filter.pointPixelScale), maximumDimension: options.maximumDimension)
+        config.width = Int(size.width); config.height = Int(size.height)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(options.framesPerSecond))
+        config.queueDepth = 5; config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.colorSpaceName = CGColorSpace.sRGB
+        config.showsCursor = false; config.showMouseClicks = false
+        config.capturesAudio = options.capturesSystemAudio
+        config.captureMicrophone = options.capturesMicrophone
+        config.microphoneCaptureDeviceID = options.microphoneDeviceID
+        config.sampleRate = 48000; config.channelCount = 2
+        config.excludesCurrentProcessAudio = true
+        config.ignoreShadowsSingleWindow = true
+        config.shouldBeOpaque = true
+        config.scalesToFit = true
+        if let sourceRect = selection.sourceRect { config.sourceRect = sourceRect }
+
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data().write(to: folder.appendingPathComponent("recording-in-progress"))
+        var project = VideoProject(duration: 0.1, width: config.width, height: config.height, frameRate: options.framesPerSecond)
+        project.edits.showsCursor = options.showsCursor
+        project.edits.showsClicks = options.showsClicks
+        project.edits.showsKeystrokes = options.showsKeystrokes
+        project.edits.keystrokesOnlyShortcuts = options.keystrokesOnlyShortcuts
+        project.edits.keystrokeScale = KeyLabel.scale(for: selection.rect.size)
+        project.edits.clickSize = VideoClick.size(for: selection.rect.size)
+        project.edits.showsCamera = options.capturesCamera
+        project.edits.maximumDimension = min(3840, options.maximumDimension)
+        try project.save(to: folder)
+        let writer = try RecordingWriter(directory: folder, width: config.width, height: config.height, options: options)
+        let stream = SCStream(filter: selection.filter, configuration: config, delegate: writer)
+        try stream.addStreamOutput(writer, type: .screen, sampleHandlerQueue: writer.queue)
+        if options.capturesSystemAudio { try stream.addStreamOutput(writer, type: .audio, sampleHandlerQueue: writer.queue) }
+        if options.capturesMicrophone { try stream.addStreamOutput(writer, type: .microphone, sampleHandlerQueue: writer.queue) }
+        let camera = options.capturesCamera ? try makeCameraSession(options: options, delegate: writer) : nil
+        return Session(rect: selection.rect, project: project, writer: writer, stream: stream, camera: camera)
     }
 
     func pause() async throws {
@@ -171,6 +194,7 @@ final class RecordingController {
         elapsed = timeline.elapsed(at: end)
         state = .stopping
         removeEventMonitors()
+        keys.dropHeld()
         timer?.invalidate(); timer = nil; microphoneLevel = 0
         var stoppingError: Error?
         do { try await stream?.stopCapture() } catch { stoppingError = error }
@@ -181,7 +205,7 @@ final class RecordingController {
             let duration = try await asset.load(.duration).seconds
             guard duration.isFinite, duration > 0 else { throw GlintError.message("The recording is empty.") }
             project.duration = duration; project.edits.trimEnd = duration
-            project.cursorSamples = cursorSamples; project.clicks = clicks; project.keystrokes = keystrokes
+            project.cursorSamples = cursorSamples; project.clicks = clicks; project.keystrokes = keys.entries
             if let cameraStart = result.cameraStartTime { project.cameraFile = "camera.mov"; project.cameraStartTime = cameraStart }
             let audioTracks = try await asset.loadTracks(withMediaType: .audio)
             let audioIDs = try await Self.recordedAudioIDs(in: asset)
@@ -254,12 +278,14 @@ final class RecordingController {
     }
 
     private func installEventMonitors() {
-        var mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp]
-        if options.showsKeystrokes { mask.insert(.keyDown) }
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+        let mouse: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp]
+        let keyboard: NSEvent.EventTypeMask = options.showsKeystrokes ? [.keyDown, .flagsChanged] : []
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouse.union(keyboard)) { [weak self] event in
             Task { @MainActor in self?.handleEvent(event) }
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+        // Glint's own windows are left out of the video, so clicks on them are too
+        guard options.showsKeystrokes else { return }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: keyboard) { [weak self] event in
             Task { @MainActor in self?.handleEvent(event) }
             return event
         }
@@ -267,22 +293,20 @@ final class RecordingController {
 
     private func handleEvent(_ event: NSEvent) {
         guard state == .recording || state == .paused else { return }
-        let release = event.type == .leftMouseUp || event.type == .rightMouseUp || event.type == .otherMouseUp
-        if release {
+        let time = timeline.presentationTime(for: event.timestamp)
+        switch event.type {
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
             if let index = clicks.lastIndex(where: { $0.button == event.buttonNumber && $0.releaseTime == nil }) {
                 clicks[index].releaseTime = max(clicks[index].time, timeline.elapsed(at: event.timestamp))
             }
-            return
-        }
-        guard state == .recording, let time = timeline.presentationTime(for: event.timestamp) else { return }
-        if event.type == .keyDown {
-            guard options.showsKeystrokes, !IsSecureEventInputEnabled() else { return }
-            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let isShortcut = !modifiers.intersection([.command, .control, .option]).isEmpty
-            if let text = Self.keyLabel(event) { keystrokes.append(.init(time: time, text: text, isShortcut: isShortcut)) }
-        } else {
+        case .flagsChanged:
+            keys.change(to: event.modifierFlags, pressedAt: IsSecureEventInputEnabled() ? nil : time, releasedAt: timeline.elapsed(at: event.timestamp))
+        case .keyDown:
+            guard let time, !IsSecureEventInputEnabled(), stopShortcut()?.matches(event) != true, let text = Self.keyLabel(event) else { return }
+            keys.press(text, modifiers: event.modifierFlags, at: time, isRepeat: event.isARepeat)
+        default:
             let position = currentPosition()
-            if position.visible { clicks.append(.init(time: time, position: position.point, button: event.buttonNumber)) }
+            if let time, position.visible { clicks.append(.init(time: time, position: position.point, button: event.buttonNumber)) }
         }
     }
 
@@ -290,15 +314,13 @@ final class RecordingController {
         let named: [UInt16: String] = [36: "Return", 48: "Tab", 49: "Space", 51: "Delete", 53: "Esc", 117: "Delete", 123: "←", 124: "→", 125: "↓", 126: "↑"]
         let key = named[event.keyCode] ?? event.charactersIgnoringModifiers?.uppercased()
         guard let key, !key.isEmpty, key.count <= 8 else { return nil }
-        let flags = event.modifierFlags
-        return (flags.contains(.control) ? "⌃" : "") + (flags.contains(.option) ? "⌥" : "")
-            + (flags.contains(.shift) ? "⇧" : "") + (flags.contains(.command) ? "⌘" : "") + key
+        return KeystrokeLog.symbols(event.modifierFlags) + key
     }
 
     private func checkpoint() {
         guard let directory, var snapshot = project, elapsed > 0 else { return }
         snapshot.duration = elapsed; snapshot.edits.trimEnd = elapsed
-        snapshot.cursorSamples = cursorSamples; snapshot.clicks = clicks; snapshot.keystrokes = keystrokes
+        snapshot.cursorSamples = cursorSamples; snapshot.clicks = clicks; snapshot.keystrokes = keys.entries
         if options.capturesCamera { snapshot.cameraFile = "camera.mov" }
         let saved = snapshot
         metadataQueue.async { [weak self] in
@@ -330,8 +352,8 @@ final class RecordingController {
 
     private func resetSession() {
         stream = nil; writer = nil; cameraSession = nil; directory = nil; project = nil
-        cursorSamples = []; clicks = []; keystrokes = []
-        state = .idle; countdownRemaining = 0; microphoneLevel = 0
+        cursorSamples = []; clicks = []; keys = KeystrokeLog()
+        state = .idle; microphoneLevel = 0
     }
 
     private static var hostTime: Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
@@ -346,7 +368,7 @@ final class RecordingController {
         guard granted else { throw GlintError.message("Allow Glint in System Settings → Privacy & Security → \(name), then try again.") }
     }
 
-    private func selectContent(_ content: SCShareableContent, target: CaptureSelection) throws -> (filter: SCContentFilter, rect: CGRect, sourceRect: CGRect?) {
+    private nonisolated static func selectContent(_ content: SCShareableContent, target: CaptureSelection, hideDesktop: Bool) throws -> (filter: SCContentFilter, rect: CGRect, sourceRect: CGRect?) {
         switch target {
         case .window(let chosen):
             guard let window = content.windows.first(where: { $0.windowID == chosen.windowID }) else {
@@ -357,7 +379,7 @@ final class RecordingController {
             guard let display = content.displays.first(where: { $0.frame.contains(rect) }) else {
                 throw GlintError.message("Choose a recording area inside one display.")
             }
-            let filter = CaptureFrame.displayFilter(display: display, content: content, hideDesktop: options.hideDesktop)
+            let filter = CaptureFrame.displayFilter(display: display, content: content, hideDesktop: hideDesktop)
             if mode == .fullScreen { return (filter, display.frame, nil) }
             return (filter, rect, rect.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY))
         case .record:
@@ -365,14 +387,14 @@ final class RecordingController {
         }
     }
 
-    static func outputSize(for points: CGSize, scale: Double, maximumDimension: Int) -> CGSize {
+    nonisolated static func outputSize(for points: CGSize, scale: Double, maximumDimension: Int) -> CGSize {
         let width = max(2, points.width * max(1, scale))
         let height = max(2, points.height * max(1, scale))
         let ratio = min(1, Double(maximumDimension) / max(width, height))
         return CGSize(width: max(2, Int(width * ratio) / 2 * 2), height: max(2, Int(height * ratio) / 2 * 2))
     }
 
-    private static func makeCameraSession(options: RecordingOptions, delegate: RecordingWriter) throws -> AVCaptureSession {
+    private nonisolated static func makeCameraSession(options: RecordingOptions, delegate: RecordingWriter) throws -> AVCaptureSession {
         let devices = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera], mediaType: .video, position: .unspecified).devices
         let device: AVCaptureDevice?
         if let identifier = options.cameraDeviceID {

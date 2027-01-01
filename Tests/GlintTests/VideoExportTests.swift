@@ -169,7 +169,7 @@ final class VideoExportTests: XCTestCase {
         var options = RecordingOptions(); options.capturesMicrophone = true
         let writer = try RecordingWriter(directory: directory, width: 64, height: 64, options: options)
         try await RecordingTests.enqueue(writer, type: .screen) { try RecordingTests.frame(at: 100) }
-        _ = try await writer.waitForFirstFrame()
+        _ = try await writer.start(at: 100)
         try await RecordingTests.enqueue(writer, type: .audio) { try RecordingTests.audio(at: 100.1, sampleRate: 48000, channels: 2, amplitude: 0.2) }
         try await RecordingTests.enqueue(writer, type: .microphone) { try RecordingTests.audio(at: 100.1, sampleRate: 44100, channels: 1, amplitude: 0.4) }
         _ = try await writer.finish(at: 101)

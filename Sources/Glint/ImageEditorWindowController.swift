@@ -412,13 +412,7 @@ private struct ImageEditorView: View {
                 let selected = EditorTools.members(key).contains(model.tool)
                 Button { if !selected { select(EditorTools.remembered(key)) } } label: { Image(systemName: EditorTools.symbol(key, active: model.tool)) }
                     .buttonStyle(ToolButtonStyle(selected: selected, size: CGSize(width: 34, height: 30), prominent: true, drawsSelection: false))
-                    .background {
-                        if selected {
-                            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-                                .fill(Color.glint)
-                                .matchedGeometryEffect(id: "tool", in: toolSelection)
-                        }
-                    }
+                    .slidingSelection(selected, fill: .glint, in: toolSelection)
                     .help(Self.help(key))
                     .accessibilityLabel(key == .pixelate ? "Redact" : key.title)
                     .accessibilityAddTraits(selected ? .isSelected : [])

@@ -21,17 +21,74 @@ struct VideoCursorSample: Codable, Equatable, Sendable {
     var visible: Bool = true
 }
 
+// quick at first and slow at the end, for anything drawn from a time rather than animated
+private func settled(_ progress: Double) -> Double { 1 - pow(1 - min(1, max(0, progress)), 3) }
+
 struct VideoClick: Codable, Equatable, Sendable {
     var time: Double
     var position: VideoPoint
     var button: Int = 0
     var releaseTime: Double?
+
+    // the ring grows and fades from the press, the live view and the video draw the same one
+    func ringProgress(at now: Double) -> Double? {
+        now >= time && now < time + 0.55 ? (now - time) / 0.55 : nil
+    }
+
+    static func ringRadius(_ progress: Double) -> Double { 12 + settled(progress) * 22 }
+
+    // keeps the ring as easy to see in a small area as on a full screen
+    static func size(for area: CGSize) -> Double { min(3, max(1, 1920 / max(1, area.width, area.height))) }
 }
 
 struct VideoKeystroke: Codable, Equatable, Sendable {
     var time: Double
     var text: String
     var isShortcut: Bool = true
+    // set for a key that was held down, the two seconds it shows for start there
+    var releaseTime: Double?
+
+    func opacity(at now: Double) -> Double {
+        now < time ? 0 : min(1, max(0, (2 - (now - (releaseTime ?? time))) / 0.25))
+    }
+
+    // every press lands with a small push, and only fades in from what was still showing
+    func look(at now: Double, after previous: VideoKeystroke?) -> Look {
+        let settled = settled((now - time) / 0.16)
+        let before = previous?.opacity(at: time) ?? 0
+        return Look(text: text, opacity: min(opacity(at: now), before + (1 - before) * settled), scale: 0.9 + 0.1 * settled)
+    }
+
+    struct Look {
+        let text: String
+        let opacity: Double
+        let scale: Double
+    }
+}
+
+extension BidirectionalCollection where Element == VideoKeystroke {
+    func shown(at now: Double, onlyShortcuts: Bool) -> VideoKeystroke.Look? {
+        guard let index = lastIndex(where: { $0.opacity(at: now) > 0 && (!onlyShortcuts || $0.isShortcut) }) else { return nil }
+        return self[index].look(at: now, after: self[..<index].last { !onlyShortcuts || $0.isShortcut })
+    }
+}
+
+// the key label at scale 1 on a 1920 wide canvas
+enum KeyLabel {
+    static let font = "HelveticaNeue-Medium"
+    static let fontSize = 24.0
+    static let height = 52.0
+    static let sidePadding = 17.0
+    static let corner = 12.0
+    static let scales = 0.5...4.0
+    // from the bottom or top of the canvas, as a share of its height
+    static let inset = 0.055
+
+    // about 45 points on screen, smaller when the recorded area is short
+    static func scale(for area: CGSize) -> Double {
+        let points = min(45, area.height * 0.12)
+        return min(scales.upperBound, max(scales.lowerBound, points * 1920 / (fontSize * max(1, area.width, area.height))))
+    }
 }
 
 struct VideoZoom: Codable, Equatable, Sendable, Identifiable {
@@ -237,7 +294,7 @@ struct VideoProject: Codable, Equatable, Sendable {
               edits.zooms.allSatisfy({ $0.start.isFinite && $0.duration.isFinite && $0.duration > 0 && $0.scale.isFinite && $0.scale >= 1 && $0.scale <= 8 && $0.center.x.isFinite && $0.center.y.isFinite }),
               cursorSamples.allSatisfy({ $0.time.isFinite && $0.position.x.isFinite && $0.position.y.isFinite }),
               clicks.allSatisfy({ click in click.time.isFinite && click.position.x.isFinite && click.position.y.isFinite && (click.releaseTime.map({ $0.isFinite && $0 >= click.time }) ?? true) }),
-              keystrokes.allSatisfy({ $0.time.isFinite && $0.text.count <= 100 }),
+              keystrokes.allSatisfy({ key in key.time.isFinite && key.text.count <= 100 && (key.releaseTime.map({ $0.isFinite && $0 >= key.time }) ?? true) }),
               zip(cursorSamples, cursorSamples.dropFirst()).allSatisfy({ $0.0.time <= $0.1.time }),
               zip(clicks, clicks.dropFirst()).allSatisfy({ $0.0.time <= $0.1.time }),
               zip(keystrokes, keystrokes.dropFirst()).allSatisfy({ $0.0.time <= $0.1.time }) else {

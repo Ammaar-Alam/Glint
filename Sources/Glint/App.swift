@@ -30,9 +30,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // the copy to hand over to when another Glint is already running
     private var survivor: URL?
     private var handedOver = false
-    // outlines the recorded area and counts down over it, never part of the recording since Glint is excluded
-    private var recordingFrame: NSPanel?
+    // outlines the recorded area and shows clicks and keys over it, never part of the recording since Glint is excluded
+    private var recordingFrames: [NSPanel] = []
     private var recordingOptions = RecordingOptions()
+    private var recordingTarget: CaptureSelection?
     private var editors: [NSWindowController] = []
     // the popup card standing in for each open editor, by editor window
     private var editedCards: [ObjectIdentifier: EditedCard] = [:]
@@ -93,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatus()
         shortcuts.onAction = { [weak self] in self?.perform($0) }
         shortcuts.start()
+        SelectionController.warmUp()
         capture.onRecord = { [weak self] target, options in
             Task { @MainActor [weak self] in
                 await self?.captureTask?.value
@@ -100,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         shelf.onCommand = { [weak self] in self?.perform($0, on: $1) }
+        recorder.stopShortcut = { [weak self] in self?.shortcuts.shortcuts[.record] }
         recorder.onFailure = { [weak self] error in
             guard let self else { return }
             self.recordingPanel?.orderOut(nil)
@@ -680,7 +683,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 panel.onClose = { [weak self, weak panel] in self?.pins.removeAll { $0 === panel } }
                 pins.append(panel)
                 pinsVisible = true
-                panel.orderFrontRegardless()
+                panel.fadeIn()
             } catch { showError(error) }
         }
     }
@@ -780,10 +783,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func startRecording(_ options: RecordingOptions, target: CaptureSelection) {
         guard terminationTask == nil, recorder.state == .idle, recordingTask == nil, !capture.isCapturing else { return }
         recordingOptions = options
+        recordingTarget = target
         recordingHiddenWindows = hideCaptureWindows()
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 72), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.title = "Recording"
-        panel.level = .floating
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -799,20 +803,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let height = host.fittingSize.height
         host.sizingOptions = []
         panel.contentView = host
-        let (area, outlined) = Self.recordingArea(target)
-        let screen = area.flatMap { area in NSScreen.screens.first { $0.frame.contains(CGPoint(x: area.midX, y: area.midY)) } }
+        let area = target.screenFrame
+        let screen = NSScreen.screens.first { $0.frame.contains(CGPoint(x: area.midX, y: area.midY)) }
             ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         if let screen {
             // wide enough for every state, the capsule centers itself under the recorded area
             let size = CGSize(width: 420, height: max(height, 72))
             let bounds = screen.visibleFrame
-            let origin = area.map { CaptureGeometry.attach(size, to: $0, within: bounds) } ?? CGPoint(x: bounds.midX - size.width / 2, y: bounds.minY + 8)
+            let origin = CaptureGeometry.attach(size, to: area, within: bounds)
             panel.setFrame(CGRect(origin: CGPoint(x: origin.x.rounded(), y: origin.y.rounded()), size: size), display: false)
-            showRecordingFrame(area: outlined ? area : nil, on: screen)
+            showRecordingFrames(target, on: screen, controls: panel.frame)
         }
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         recordingPanel = panel
-        panel.orderFrontRegardless()
+        panel.fadeIn()
         recordingTask = Task {
             defer { recordingTask = nil }
             do { try await recorder.start(options: options, target: target) }
@@ -846,7 +849,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !restart { alert.buttons.first?.hasDestructiveAction = true }
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn, recorder.state == .recording || recorder.state == .paused else { return }
-        let options = recordingOptions
+        let options = recordingOptions, target = recordingTarget
         pendingWrites += 1
         Task {
             defer { pendingWrites -= 1 }
@@ -855,7 +858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let url = try await recorder.stop()
                 try await Task.detached(priority: .utility) { try FileManager.default.removeItem(at: url) }.value
             } catch { showError(error); return }
-            if restart { showRecordingSetup(options.format) }
+            if restart, let target { startRecording(options, target: target) }
         }
     }
 
@@ -868,38 +871,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // what is recorded in screen coordinates, and whether it gets an outline
-    // full screens pick the display but need no outline, windows can move so they are not outlined
-    private static func recordingArea(_ target: CaptureSelection) -> (CGRect?, outlined: Bool) {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+    // a recorded window can move to any screen, everything else stays on the one it started on
+    private func showRecordingFrames(_ target: CaptureSelection, on screen: NSScreen, controls: CGRect) {
+        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        var screens = [screen]
+        var area: CGRect?
         switch target {
-        case .region(let rect, let mode): return (CaptureGeometry.cocoaRect(fromQuartz: rect, primaryHeight: primaryHeight), mode != .fullScreen)
-        case .window(let window): return (CaptureGeometry.cocoaRect(fromQuartz: window.frame, primaryHeight: primaryHeight), false)
-        case .record(let inner, _): return recordingArea(inner)
+        case .region(let rect, let mode): area = mode == .fullScreen ? nil : rect
+        default: screens = NSScreen.screens
+        }
+        recordingFrames.forEach { $0.orderOut(nil) }
+        recordingFrames = screens.map { screen in
+            let panel = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.level = .floating
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = false
+            panel.ignoresMouseEvents = true
+            panel.hidesOnDeactivate = false
+            panel.isReleasedWhenClosed = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            panel.contentView = NSHostingView(rootView: RecordingFrame(
+                recorder: recorder, options: recordingOptions,
+                screen: CaptureGeometry.quartzRect(fromCocoa: screen.frame, primaryHeight: primaryHeight), area: area,
+                controls: CaptureGeometry.quartzRect(fromCocoa: controls, primaryHeight: primaryHeight)))
+            panel.setFrame(screen.frame, display: false)
+            panel.fadeIn()
+            return panel
         }
     }
 
-    private func showRecordingFrame(area: CGRect?, on screen: NSScreen) {
-        recordingFrame?.orderOut(nil)
-        let panel = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.level = .floating
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
-        panel.isReleasedWhenClosed = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        let local = area.map { CGRect(x: $0.minX - screen.frame.minX, y: screen.frame.maxY - $0.maxY, width: $0.width, height: $0.height) }
-        panel.contentView = NSHostingView(rootView: RecordingFrame(recorder: recorder, area: local))
-        panel.setFrame(screen.frame, display: false)
-        recordingFrame = panel
-        panel.orderFrontRegardless()
-    }
-
     private func restoreRecordingWindows() {
-        recordingFrame?.orderOut(nil)
-        recordingFrame = nil
+        recordingFrames.forEach { $0.orderOut(nil) }
+        recordingFrames.removeAll()
+        recordingTarget = nil
         restoreCaptureWindows(recordingHiddenWindows)
         recordingHiddenWindows.removeAll()
     }

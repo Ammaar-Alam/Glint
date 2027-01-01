@@ -12,6 +12,15 @@ enum CaptureSelection {
     case region(CGRect, CaptureMode)
     case window(SCWindow)
     indirect case record(CaptureSelection, RecordingOptions)
+
+    var screenFrame: CGRect {
+        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        switch self {
+        case .region(let rect, _): return CaptureGeometry.cocoaRect(fromQuartz: rect, primaryHeight: primaryHeight)
+        case .window(let window): return CaptureGeometry.cocoaRect(fromQuartz: window.frame, primaryHeight: primaryHeight)
+        case .record(let target, _): return target.screenFrame
+        }
+    }
 }
 
 enum CaptureGeometry {
@@ -92,10 +101,11 @@ final class SelectionController {
     private var snapshots: (() async -> [FrozenDisplayFrame])?
     private var snapshotTask: Task<Void, Never>?
     private var toolbarSize = CGSize.zero
-    private var toolbarVisible = false
+    // where the bar is or is heading, nil while it's hidden
+    private var toolbarTarget: CGRect?
     private var moveObserver: NSObjectProtocol?
-    // where the bar was dragged to, as a share of the screen so it holds across displays
-    private static let placementKey = "captureBarPlacement"
+    // the center of a bar dragged aside, until the next area is drawn
+    private var draggedCenter: CGPoint?
     // where the bar's card sat when the overlay closed so what follows can take its place
     static private(set) var lastBarFrame: CGRect?
     private var showsLoupe = false
@@ -120,11 +130,11 @@ final class SelectionController {
                               snapshots: (() async -> [FrozenDisplayFrame])? = nil) async -> CaptureSelection? {
         guard active == nil else { return nil }
         let controller = SelectionController(allInOne: mode == .allInOne || recording != nil, allowsRecording: allowsRecording || recording != nil)
-        controller.mode = mode == .allInOne ? .area : mode
+        // all-in-one stays the mode until something is picked
+        controller.mode = mode
         if let recording {
             controller.bar.recording = true
             controller.bar.options.format = recording
-            controller.mode = controller.bar.options.mode.captureMode
         }
         controller.frozenFrames = frozenFrames
         controller.bar.timerApplies = frozenFrames.isEmpty
@@ -132,6 +142,19 @@ final class SelectionController {
         controller.snapshots = snapshots
         controller.configureCandidates(windows)
         return await controller.run()
+    }
+
+    // the first glass drawn after launch takes a visible moment, so a bar nobody sees goes first
+    static func warmUp() {
+        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
+        panel.contentView = NSHostingView(rootView: CaptureBar(model: CaptureBarModel(allInOne: true, allowsRecording: true)))
+        panel.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { panel.close() }
     }
 
     private func configureCandidates(_ windows: [SCWindow]) {
@@ -167,7 +190,6 @@ final class SelectionController {
                     let view = SelectionView(frame: backdrop.bounds)
                     view.autoresizingMask = [.width, .height]
                     view.screenFrame = screen.frame
-                    view.isWindowSelection = isWindowSelection
                     let identifier = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
                     view.displayID = identifier
                     view.backgroundImage = frozenFrames.first { $0.displayID == identifier }?.image
@@ -182,14 +204,14 @@ final class SelectionController {
                     panel.makeFirstResponder(view)
                     panels.append(panel)
                     views.append(view)
-                    panel.orderFrontRegardless()
+                    panel.fadeIn(0.12)
                 }
                 NSApp.activate(ignoringOtherApps: true)
                 let point = NSEvent.mouseLocation
                 lastPointer = point
                 focusOverlay()
-                // plain shortcuts capture on release, the all-in-one bar waits for a drawn area unless recording
-                if allInOne && bar.recording { showToolbar() }
+                // plain shortcuts capture on release, all-in-one asks what to do first
+                if allInOne { showToolbar() }
                 move(to: point, modifiers: [])
                 loadSnapshots()
             }
@@ -238,6 +260,7 @@ final class SelectionController {
             updateCursor(at: point)
         } else {
             start = point
+            draggedCenter = nil
             regionSelectionLocked = false
             selection = CGRect(origin: point, size: .zero)
             move(to: point, modifiers: [])
@@ -260,15 +283,29 @@ final class SelectionController {
             selection = CaptureGeometry.adjusted(drag.origin, edges: drag.edges, by: delta, ratio: ratio)
         } else if let start {
             selection = CaptureGeometry.rectangle(from: start, to: point, ratio: modifiers.contains(.shift) ? 1 : nil)
+            // drawing without picking anything first means an area
+            if mode == .allInOne, hasTarget { mode = .area }
         }
         updateCursor(at: point)
         updateViews(pointer: point)
     }
 
+    private var hasTarget: Bool {
+        isWindowSelection ? selectedWindow != nil : selection.map { $0.width >= 2 && $0.height >= 2 } ?? false
+    }
+
+    private var restingCursor: NSCursor {
+        switch mode {
+        case .allInOne, .fullScreen: return .arrow
+        case .window: return .pointingHand
+        default: return .crosshair
+        }
+    }
+
     private func updateCursor(at point: CGPoint) {
         if let drag, drag.edges != (0, 0) { return }
         guard let edges = grip(at: point) else {
-            (isWindowSelection ? NSCursor.pointingHand : NSCursor.crosshair).set()
+            restingCursor.set()
             return
         }
         let position: NSCursor.FrameResizePosition? = switch (edges.x, edges.y) {
@@ -298,20 +335,20 @@ final class SelectionController {
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        // drag the bar by its background, it stays wherever it was left
+        // drag the bar by its background to move it aside
         panel.isMovableByWindowBackground = true
-        moveObserver = NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) { [weak panel] _ in
+        moveObserver = NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) { [weak self, weak panel] _ in
             MainActor.assumeIsolated {
-                guard let panel, NSApp.currentEvent?.type == .leftMouseDragged, let screen = panel.screen else { return }
-                let bounds = screen.visibleFrame
-                UserDefaults.standard.set([(panel.frame.midX - bounds.minX) / bounds.width, (panel.frame.midY - bounds.minY) / bounds.height], forKey: Self.placementKey)
+                // the bar also moves on its own, only a drag that began on it counts
+                guard let panel, let event = NSApp.currentEvent, event.type == .leftMouseDragged, event.window === panel else { return }
+                self?.draggedCenter = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
             }
         }
         bar.onMode = { [weak self] in self?.changeMode($0) }
         bar.onRecording = { [weak self] recording in
             guard let self else { return }
             bar.recording = recording
-            if recording, ![.area, .fullScreen, .window].contains(mode) { changeMode(.area) }
+            if recording, [.scrolling, .text].contains(mode) { changeMode(.area) }
             else { updateViews(pointer: lastPointer) }
         }
         bar.onCapture = { [weak self] in self?.captureSelection() }
@@ -319,55 +356,57 @@ final class SelectionController {
         bar.onResize = { [weak self] in self?.placeToolbar($0) }
         let host = FirstMouseHostingView(rootView: CaptureBar(model: bar))
         panel.contentView = host
-        // placed while invisible, then fades in where it belongs instead of sliding across the screen
-        panel.alphaValue = 0
         placeToolbar(host.fittingSize)
+        panel.animationBehavior = .utilityWindow
         panel.orderFrontRegardless()
     }
 
     private func placeToolbar(_ size: CGSize) {
         toolbarSize = size
-        layoutToolbar(hidden: false)
+        layoutToolbar()
     }
 
     // the bar rides under the chosen area like a part of it, and steps away while the area is being drawn
-    private func layoutToolbar(hidden: Bool) {
-        guard let toolbar, toolbarSize.width > 0 else { return }
-        // a drawn area keeps the bar under it, otherwise it waits in the middle or where it was dragged
-        let area = mode == .area || mode == .scrolling ? selection : nil
-        let anchor = area.map { CGPoint(x: $0.midX, y: $0.midY) } ?? lastPointer
-        let frame = (NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.screens[0]).visibleFrame
-        let placed = (UserDefaults.standard.array(forKey: Self.placementKey) as? [Double]).flatMap { $0.count == 2 ? $0 : nil }
-        let origin: CGPoint
-        if let placed {
-            let x = min(max(frame.minX + frame.width * placed[0] - toolbarSize.width / 2, frame.minX), frame.maxX - toolbarSize.width)
-            let y = min(max(frame.minY + frame.height * placed[1] - toolbarSize.height / 2, frame.minY), frame.maxY - toolbarSize.height)
-            origin = CGPoint(x: x, y: y)
-        } else if let area {
-            origin = CaptureGeometry.attach(toolbarSize, to: area, within: frame)
-        } else {
-            origin = CGPoint(x: frame.midX - toolbarSize.width / 2, y: frame.midY - toolbarSize.height / 2)
-        }
-        let target = CGRect(origin: CGPoint(x: origin.x.rounded(), y: origin.y.rounded()), size: toolbarSize)
-        // each change animates once, pointer moves in between leave a running fade alone
-        if hidden {
-            guard toolbarVisible else { return }
-            toolbarVisible = false
+    private func layoutToolbar() {
+        // a press that changes nothing leaves the bar where it is
+        guard let toolbar, toolbarSize.width > 0, start == nil || hasTarget else { return }
+        if start != nil || drag.map({ $0.origin != selection }) ?? false {
+            guard toolbarTarget != nil else { return }
+            toolbarTarget = nil
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.1
+                context.duration = 0.12
                 toolbar.animator().alphaValue = 0
             }
             return
         }
-        let appearing = !toolbarVisible
-        guard appearing || toolbar.frame != target else { return }
-        toolbarVisible = true
-        // an invisible bar jumps straight to its spot and only fades
-        if appearing { toolbar.setFrame(target, display: true) }
+        // a drawn area keeps the bar under it, otherwise it waits in the middle
+        let area = mode == .area || mode == .scrolling ? selection : nil
+        let anchor = draggedCenter ?? area.map { CGPoint(x: $0.midX, y: $0.midY) } ?? lastPointer
+        let frame = (NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.screens[0]).visibleFrame
+        var origin: CGPoint
+        if draggedCenter == nil, let area {
+            origin = CaptureGeometry.attach(toolbarSize, to: area, within: frame)
+        } else {
+            let center = draggedCenter ?? CGPoint(x: frame.midX, y: frame.midY)
+            origin = CGPoint(x: min(max(center.x - toolbarSize.width / 2, frame.minX), frame.maxX - toolbarSize.width),
+                             y: min(max(center.y - toolbarSize.height / 2, frame.minY), frame.maxY - toolbarSize.height))
+        }
+        origin = CGPoint(x: origin.x.rounded(), y: origin.y.rounded())
+        let target = CGRect(origin: origin, size: toolbarSize)
+        // pointer moves on the way there leave the running animation alone
+        guard toolbarTarget != target else { return }
+        let appearing = toolbarTarget == nil
+        toolbarTarget = target
+        let motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        // a hidden bar skips the trip across the screen and settles into place
+        if appearing {
+            toolbar.alphaValue = 0
+            toolbar.setFrame(motion ? target.offsetBy(dx: 0, dy: -10) : target, display: true)
+        }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = appearing ? 0.16 : 0.2
-            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1)
-            if !appearing { toolbar.animator().setFrame(target, display: true) }
+            context.duration = motion || appearing ? 0.25 : 0
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+            toolbar.animator().setFrame(target, display: true)
             toolbar.animator().alphaValue = 1
         }
     }
@@ -391,7 +430,7 @@ final class SelectionController {
     private func captureSelection() {
         let target: CaptureSelection
         if isWindowSelection, let selectedWindow { target = .window(selectedWindow) }
-        else if !isWindowSelection, let selection, selection.width >= 2, selection.height >= 2 {
+        else if let selection, hasTarget {
             target = .region(CaptureGeometry.quartzRect(fromCocoa: selection, primaryHeight: primaryHeight), mode)
         } else { NSSound.beep(); return }
         guard bar.recording else { finish(target); return }
@@ -412,7 +451,7 @@ final class SelectionController {
         }
         guard !isWindowSelection else { return }
         move(to: point, modifiers: modifiers)
-        guard let selection, selection.width >= 2, selection.height >= 2 else {
+        guard let selection, hasTarget else {
             start = nil
             self.selection = nil
             updateViews(pointer: point)
@@ -431,13 +470,14 @@ final class SelectionController {
             view.pointer = CGPoint(x: pointer.x - view.screenFrame.minX, y: pointer.y - view.screenFrame.minY)
             view.caption = selectedWindow?.title.flatMap { $0.isEmpty ? nil : $0 } ?? selectedWindow?.owningApplication?.applicationName
             view.isWindowSelection = isWindowSelection
+            view.restingCursor = restingCursor
             view.showsHandles = allInOne && regionSelectionLocked && !isWindowSelection && mode != .fullScreen
             view.showsFrozenBackground = mode != .window && mode != .scrolling && !bar.recording
-            view.showsMagnifier = showsLoupe && selecting && !isWindowSelection && mode != .fullScreen && view.screenFrame.contains(pointer)
+            view.showsMagnifier = showsLoupe && selecting && restingCursor == .crosshair && view.screenFrame.contains(pointer)
             view.refresh()
         }
-        if allInOne, toolbar == nil, regionSelectionLocked { showToolbar() }
-        layoutToolbar(hidden: start != nil || drag != nil)
+        if bar.ready != hasTarget { bar.ready = hasTarget }
+        layoutToolbar()
     }
 
     private func handleKey(_ event: NSEvent) {
@@ -474,6 +514,7 @@ final class SelectionController {
             }
             selection = rect
             regionSelectionLocked = true
+            if mode == .allInOne { mode = .area }
         }
         let point = selection.map { CGPoint(x: $0.midX, y: $0.midY) } ?? NSEvent.mouseLocation
         updateViews(pointer: point)
@@ -486,8 +527,7 @@ final class SelectionController {
         snapshotTask = nil
         if let moveObserver { NotificationCenter.default.removeObserver(moveObserver) }
         moveObserver = nil
-        // the card sits inside the bar window's 20 point shadow margin
-        Self.lastBarFrame = toolbarVisible ? toolbar?.frame.insetBy(dx: 20, dy: 20) : nil
+        Self.lastBarFrame = toolbarTarget == nil ? nil : toolbar?.frame.insetBy(dx: CaptureBar.margin, dy: CaptureBar.margin)
         toolbar?.orderOut(nil)
         toolbar?.close()
         toolbar = nil
@@ -500,16 +540,6 @@ final class SelectionController {
             previousApplication?.activate(options: [])
         }
         continuation.resume(returning: result)
-    }
-}
-
-private extension RecordingMode {
-    var captureMode: CaptureMode {
-        switch self {
-        case .area: return .area
-        case .window: return .window
-        case .fullScreen: return .fullScreen
-        }
     }
 }
 
@@ -527,6 +557,7 @@ final class SelectionView: NSView {
     var pointer: CGPoint = .zero
     var caption: String?
     var isWindowSelection = false
+    var restingCursor = NSCursor.crosshair
     var showsHandles = false
     var backgroundImage: CGImage? { didSet { applyBackground() } }
     var showsFrozenBackground = true { didSet { if showsFrozenBackground != oldValue { applyBackground() } } }
@@ -545,11 +576,22 @@ final class SelectionView: NSView {
     private let handles = (0..<8).map { _ in CALayer() }
     private let label = PillView()
     private let loupe = LoupeView()
+    // the window lit up by the last refresh
+    private var highlight: CGRect?
+    private static func appear(after delay: TimeInterval = 0) -> CABasicAnimation {
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.beginTime = CACurrentMediaTime() + delay
+        fade.fillMode = .backwards
+        fade.duration = 0.15
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        return fade
+    }
 
     override var acceptsFirstResponder: Bool { true }
     override var isOpaque: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: isWindowSelection ? .pointingHand : .crosshair) }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: restingCursor) }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -611,9 +653,21 @@ final class SelectionView: NSView {
     }
 
     func refresh() {
+        let selected = selection.flatMap { $0.isEmpty ? nil : $0 }
+        let window = isWindowSelection ? selected : nil
+        // the highlight glides from one window to the next, everything else keeps up with the pointer
+        let glides = window != nil && highlight != nil && window != highlight && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        CATransaction.setDisableActions(!glides)
+        CATransaction.setAnimationDuration(0.15)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
         defer { CATransaction.commit() }
+        if window != highlight {
+            if highlight == nil { edge.add(Self.appear(), forKey: "appear") }
+            label.layer?.add(Self.appear(after: glides ? 0.08 : 0), forKey: "appear")
+            highlight = window
+        }
+        if showsHandles, selected != nil, handles[0].isHidden { handles.forEach { $0.add(Self.appear(), forKey: "appear") } }
         let area = bounds
         let hole = selection.map { $0.intersection(area) } ?? .null
         if hole.isNull || hole.isEmpty {
@@ -625,10 +679,9 @@ final class SelectionView: NSView {
             shades[2].frame = CGRect(x: 0, y: hole.minY, width: hole.minX, height: hole.height)
             shades[3].frame = CGRect(x: hole.maxX, y: hole.minY, width: area.width - hole.maxX, height: hole.height)
         }
-        let selected = selection.flatMap { $0.isEmpty ? nil : $0 }
         edge.isHidden = selected == nil
         outline.isHidden = selected == nil || isWindowSelection
-        for line in crosshair { line.isHidden = selected != nil || isWindowSelection }
+        for line in crosshair { line.isHidden = selected != nil || restingCursor != .crosshair }
         for handle in handles { handle.isHidden = selected == nil || !showsHandles }
         label.isHidden = selected == nil
         if let selected {
@@ -782,6 +835,8 @@ final class CaptureBarModel {
     let allowsRecording: Bool
     var mode: CaptureMode = .area
     var recording = false
+    // there is something to capture
+    var ready = false
     var options = RecordingOptions.saved()
     // a frozen screen already ran its countdown before the bar opened
     var timerApplies = true
@@ -800,84 +855,81 @@ final class CaptureBarModel {
 struct CaptureBar: View {
     @Bindable var model: CaptureBarModel
     @AppStorage("captureDelay") private var delay = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var kinds
+    @Namespace private var tiles
 
     private var modes: [CaptureMode] { model.recording ? [.area, .fullScreen, .window] : [.area, .fullScreen, .window, .scrolling, .text] }
 
-    // pick what, then go; settings read as quiet values beside the one action
+    // what changes with the kind of capture leaves first, then the new controls arrive once the glass has made room
+    private static let swap = AnyTransition.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.16).delay(0.06)), removal: .opacity.animation(.easeOut(duration: 0.08)))
+
+    // the window around the bar leaves room for its shadow
+    static let margin: CGFloat = 20
+
+    // what, where, then go; recording adds its settings underneath
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            HStack(spacing: 2) { ForEach(modes) { modeTile($0) } }
-            Divider().padding(.vertical, 10)
+        VStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Button(action: model.onCancel) { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)) }
+                    .buttonStyle(ToolButtonStyle(tint: .primary))
+                    .help("Close")
+                    .accessibilityLabel("Close")
+                if model.allowsRecording {
+                    Segmented {
+                        kind("Screenshot", selected: !model.recording) { model.onRecording(false) }
+                        kind("Record", selected: model.recording) { model.onRecording(true) }
+                    }
+                }
+                HStack(spacing: 2) { ForEach(modes) { modeTile($0) } }.padding(.leading, 6)
+                BarDivider()
+                if model.recording {
+                    HStack(spacing: 0) {
+                        FlatPicker(selection: $model.options.format, options: [("Video", RecordingFormat.video), ("GIF", .gif)], quiet: true)
+                        FlatPicker(selection: $model.options.framesPerSecond, options: [("24 fps", 24), ("30 fps", 30), ("60 fps", 60)], quiet: true)
+                        FlatPicker(selection: $model.options.maximumDimension, options: [("1080p", 1920), ("1440p", 2560), ("4K", 3840)], quiet: true)
+                        FlatPicker(selection: $model.options.countdown, options: Self.countdowns, symbol: "timer", quiet: true).help("Countdown before recording starts")
+                    }
+                    .transition(Self.swap)
+                } else if model.timerApplies {
+                    FlatPicker(selection: $delay, options: Self.timers, symbol: "timer", quiet: true).help("Timer").transition(Self.swap)
+                }
+                Button(action: model.onCapture) {
+                    if model.recording { Label("Record", systemImage: "record.circle") } else { Text("Capture") }
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                .fixedSize()
+                .opacity(model.ready ? 1 : 0.3)
+                .animation(.easeOut(duration: 0.15), value: model.ready)
+                .disabled(!model.ready)
+            }
             if model.recording {
                 RecordingBarControls(options: $model.options)
-                    .padding(.bottom, 8)
-                    .transition(.opacity)
+                    .transition(Self.swap)
             }
-            footer
         }
-        .padding(12)
-        .frame(width: 420)
-        // the shadow belongs to the card alone, on the whole view it haloes every label
-        .background {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.white)
-                .shadow(color: .black.opacity(0.16), radius: 16, y: 5)
-        }
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.black.opacity(0.08)))
+        .padding(10)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .glassEffect(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .fixedSize()
-        .padding(20)
-        .animation(.snappy(duration: 0.2), value: model.recording)
-        .animation(.snappy(duration: 0.16), value: model.mode)
+        .padding(Self.margin)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: model.recording)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: model.mode)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { model.onResize($0) }
-    }
-
-    private var header: some View {
-        HStack(spacing: 8) {
-            if model.allowsRecording {
-                Segmented {
-                    kind("Screenshot", selected: !model.recording) { model.onRecording(false) }
-                    kind("Record", selected: model.recording) { model.onRecording(true) }
-                }
-            }
-            Spacer(minLength: 8)
-            Button(action: model.onCancel) { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)) }
-                .buttonStyle(ToolButtonStyle(size: CGSize(width: 24, height: 24)))
-                .help("Close")
-                .accessibilityLabel("Close")
-        }
-        .padding(.bottom, 10)
     }
 
     private func modeTile(_ mode: CaptureMode) -> some View {
         Button { model.onMode(mode) } label: {
-            VStack(spacing: 5) {
-                Image(systemName: mode.symbol).font(.system(size: 15, weight: .medium)).frame(height: 18)
+            VStack(spacing: 4) {
+                Image(systemName: mode.symbol).font(.system(size: 16, weight: .medium)).frame(height: 18)
                 Text(name(mode)).font(.system(size: 11, weight: .medium))
             }
-            .frame(maxWidth: .infinity)
         }
-        .buttonStyle(ToolButtonStyle(selected: model.mode == mode, size: CGSize(width: 0, height: 50)))
+        .buttonStyle(ToolButtonStyle(selected: model.mode == mode, size: CGSize(width: 62, height: 48), tint: .primary, drawsSelection: false))
+        .slidingSelection(model.mode == mode, fill: .primary.opacity(0.14), in: tiles)
+        .transition(Self.swap)
         .help(name(mode))
         .accessibilityAddTraits(model.mode == mode ? .isSelected : [])
-    }
-
-    private var footer: some View {
-        HStack(spacing: 2) {
-            if model.recording {
-                FlatPicker(selection: $model.options.format, options: [("Video", RecordingFormat.video), ("GIF", .gif)], quiet: true)
-                FlatPicker(selection: $model.options.framesPerSecond, options: [("24 fps", 24), ("30 fps", 30), ("60 fps", 60)], quiet: true)
-                FlatPicker(selection: $model.options.maximumDimension, options: [("1080p", 1920), ("1440p", 2560), ("4K", 3840)], quiet: true)
-                FlatPicker(selection: $model.options.countdown, options: Self.countdowns, symbol: "timer", quiet: true).help("Countdown before recording starts")
-            } else if model.timerApplies {
-                FlatPicker(selection: $delay, options: Self.timers, symbol: "timer", quiet: true).help("Timer")
-            }
-            Spacer(minLength: 8)
-            Button(action: model.onCapture) {
-                if model.recording { Label("Record", systemImage: "record.circle") } else { Text("Capture") }
-            }
-            .buttonStyle(PrimaryButtonStyle())
-        }
     }
 
     private static let timers: [(String, Int)] = [("No Timer", 0), ("3 Seconds", 3), ("5 Seconds", 5), ("10 Seconds", 10)]
@@ -885,16 +937,9 @@ struct CaptureBar: View {
 
     private func kind(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) { Text(title).font(.system(size: 12, weight: .semibold)).padding(.horizontal, 12) }
-            .buttonStyle(ToolButtonStyle(selected: selected, size: CGSize(width: 0, height: 24), tint: .primary))
+            .buttonStyle(ToolButtonStyle(selected: selected, size: CGSize(width: 0, height: 24), tint: .primary, drawsSelection: false))
+            .slidingSelection(selected, fill: .primary.opacity(0.14), in: kinds)
             .fixedSize()
-            .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func tool(_ symbol: String, help: String, selected: Bool = false, segment: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Image(systemName: symbol) }
-            .buttonStyle(segment ? ToolButtonStyle(selected: selected, size: CGSize(width: 30, height: 24), tint: .primary) : ToolButtonStyle(selected: selected))
-            .help(help)
-            .accessibilityLabel(help)
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
 

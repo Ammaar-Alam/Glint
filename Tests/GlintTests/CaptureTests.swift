@@ -155,4 +155,88 @@ final class CaptureTests: XCTestCase {
         // an area at the edge keeps the bar on screen
         XCTAssertEqual(CaptureGeometry.attach(bar, to: CGRect(x: 900, y: 300, width: 100, height: 100), within: screen).x, 700)
     }
+
+    @MainActor
+    func testAllInOneAsksFirstAndDrawingPicksAnArea() async throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.screens.first).frame
+        let choice = Task { await SelectionController.selectCapture(mode: .allInOne, windows: [], showsLoupe: false) }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(NSApp.windows.contains { $0.title == "Capture" && $0.isVisible })
+        let view = try XCTUnwrap(NSApp.windows.lazy.filter(\.isVisible).compactMap { $0.contentView?.subviews.first as? SelectionView }.first { $0.screenFrame == screen })
+        XCTAssertEqual(view.restingCursor, .arrow)
+        XCTAssertNil(view.selection)
+
+        // a plain click picks nothing
+        let start = CGPoint(x: screen.midX, y: screen.midY), end = CGPoint(x: start.x + 200, y: start.y + 100)
+        view.onDown?(start); view.onUp?(start, [])
+        XCTAssertEqual(view.restingCursor, .arrow)
+        view.onDown?(start); view.onMove?(end, []); view.onUp?(end, [])
+        XCTAssertEqual(view.restingCursor, .crosshair)
+        view.onKey?(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                                                   characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)))
+        guard case .region(let rect, .area)? = await choice.value else { return XCTFail("expected an area") }
+        XCTAssertEqual(rect.size, CGSize(width: 200, height: 100))
+    }
+
+    @MainActor func testBarHoldsStillWhileDrawingAndReopensInTheMiddle() async throws {
+        _ = NSApplication.shared
+        func open() async throws -> (Task<CaptureSelection?, Never>, NSWindow, SelectionView) {
+            let choice = Task { await SelectionController.selectCapture(mode: .allInOne, windows: [], showsLoupe: false) }
+            try await Task.sleep(for: .milliseconds(400))
+            let bar = try XCTUnwrap(NSApp.windows.first { $0.title == "Capture" && $0.isVisible })
+            let view = try XCTUnwrap(NSApp.windows.lazy.filter(\.isVisible).compactMap { $0.contentView?.subviews.first as? SelectionView }.first { $0.screenFrame == bar.screen?.frame })
+            return (choice, bar, view)
+        }
+        var (choice, bar, view) = try await open()
+        let visible = try XCTUnwrap(bar.screen).visibleFrame
+        XCTAssertEqual(bar.frame.midX, visible.midX, accuracy: 1)
+        XCTAssertEqual(bar.frame.midY, visible.midY, accuracy: 1)
+
+        func startDrag(on window: NSWindow) throws {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDragged, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            NSApp.postEvent(event, atStart: true)
+            _ = NSApp.nextEvent(matching: .leftMouseDragged, until: .distantPast, inMode: .default, dequeue: true)
+            XCTAssertTrue(NSApp.currentEvent?.window === window)
+        }
+        try startDrag(on: XCTUnwrap(view.window))
+        func draw(_ area: CGRect) {
+            view.onMove?(area.origin, [])
+            view.onMove?(CGPoint(x: area.maxX, y: area.maxY), [])
+            view.onUp?(CGPoint(x: area.maxX, y: area.maxY), [])
+        }
+        let first = CGRect(x: visible.midX - 100, y: visible.midY, width: 200, height: 100)
+        view.onDown?(first.origin); draw(first)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(bar.frame.midX, first.midX, accuracy: 1)
+        XCTAssertEqual(bar.frame.maxY, first.minY, accuracy: 1)
+
+        // neither a click on the area nor a press to draw again touches the bar
+        let inside = CGPoint(x: first.midX, y: first.midY)
+        view.onDown?(inside); view.onUp?(inside, [])
+        XCTAssertEqual(bar.alphaValue, 1)
+        let before = bar.frame, second = first.offsetBy(dx: 0, dy: 150)
+        view.onDown?(second.origin)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(bar.frame, before)
+        draw(second)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(bar.frame.maxY, second.minY, accuracy: 1)
+
+        // a bar dragged aside stays there until the next time
+        try startDrag(on: bar)
+        bar.setFrameOrigin(CGPoint(x: visible.minX + 40, y: visible.minY + 40))
+        let aside = bar.frame
+        view.onMove?(second.origin, [])
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(bar.frame, aside)
+        view.onCancel?()
+        _ = await choice.value
+
+        (choice, bar, view) = try await open()
+        XCTAssertEqual(bar.frame.midX, visible.midX, accuracy: 1)
+        XCTAssertEqual(bar.frame.midY, visible.midY, accuracy: 1)
+        view.onCancel?()
+        _ = await choice.value
+    }
 }

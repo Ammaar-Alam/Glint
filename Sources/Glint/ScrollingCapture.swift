@@ -201,13 +201,14 @@ final class ScrollingCaptureController {
         let bar = SelectionController.lastBarFrame
         let from = bar ?? CGRect(origin: CaptureGeometry.attach(card, to: cocoaRect, within: screen), size: card)
         let to = CGRect(x: (from.midX - card.width / 2).rounded(), y: (from.midY - card.height / 2).rounded(), width: card.width, height: card.height)
-        panel.setFrame(from.insetBy(dx: -20, dy: -20), display: true)
+        panel.setFrame(from.insetBy(dx: -CaptureBar.margin, dy: -CaptureBar.margin), display: true)
+        panel.animationBehavior = .utilityWindow
         panel.alphaValue = bar == nil ? 0 : 1
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.3
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1)
-            panel.animator().setFrame(to.insetBy(dx: -20, dy: -20), display: true)
+            panel.animator().setFrame(to.insetBy(dx: -CaptureBar.margin, dy: -CaptureBar.margin), display: true)
             panel.animator().alphaValue = 1
         }
     }
@@ -293,7 +294,7 @@ final class ScrollingCaptureController {
     }
 }
 
-// the same white card as the capture bar so one can become the other
+// the same glass as the capture bar so one can become the other
 struct DoneCard: View {
     let action: () -> Void
     var lost = false
@@ -305,19 +306,16 @@ struct DoneCard: View {
                 if lost { Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold)) }
                 Text("Done")
             }
+            .font(.system(size: 13, weight: .semibold))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(PrimaryButtonStyle())
+        .buttonStyle(PressButtonStyle())
         .accessibilityHint(lost ? "Scroll back up to continue the capture" : "")
         .animation(.snappy(duration: 0.16), value: lost)
         .opacity(shown ? 1 : 0)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.white)
-                .shadow(color: .black.opacity(0.16), radius: 16, y: 5)
-        }
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.black.opacity(0.08)))
-        .padding(20)
+        .glassEffect(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(CaptureBar.margin)
         .onAppear { withAnimation(.easeOut(duration: 0.2).delay(0.15)) { shown = true } }
     }
 }

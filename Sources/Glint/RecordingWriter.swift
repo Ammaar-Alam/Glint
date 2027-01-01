@@ -72,6 +72,8 @@ final class RecordingWriter: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptu
     private var microphoneInput: AVAssetWriterInput?
     private let frameRate: Int
     private var timeline = RecordingTimeline()
+    private var startTime: Double?
+    private var heldFrame: CMSampleBuffer?
     private var startWaiters: [CheckedContinuation<Double, Error>] = []
     private var failure: Error?
     private var isFinishing = false
@@ -126,9 +128,12 @@ final class RecordingWriter: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptu
         queue.async { self.cameraClock = clock }
     }
 
-    func waitForFirstFrame() async throws -> Double {
+    // capture can run ahead of the recording, which begins here with the screen as it is now
+    func start(at hostTime: Double) async throws -> Double {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
+                self.startTime = hostTime
+                if let frame = self.heldFrame { self.heldFrame = nil; self.consumeFrame(frame, at: hostTime) }
                 if let failure = self.failure { continuation.resume(throwing: failure) }
                 else if let origin = self.timeline.origin, self.lastVideoSample != nil { continuation.resume(returning: origin) }
                 else {
@@ -173,20 +178,11 @@ final class RecordingWriter: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptu
             if let raw = attachments?.first?[.status] as? Int,
                raw != SCFrameStatus.complete.rawValue && raw != SCFrameStatus.started.rawValue { return }
             guard sampleBuffer.imageBuffer != nil else { return }
-            if timeline.origin == nil {
-                guard writer.startWriting() else { fail(writer.error ?? GlintError.message("The recording couldn’t be started.")); return }
-                writer.startSession(atSourceTime: .zero)
-                timeline.origin = hostTime
-            }
-            guard let time = timeline.presentationTime(for: hostTime) else { return }
             if let frame = attachments?.first?[.screenRect] as? CGRect { onWindowFrame?(frame) }
             else if let dictionary = attachments?.first?[.screenRect] as? [String: Any],
                     let frame = CGRect(dictionaryRepresentation: dictionary as CFDictionary) { onWindowFrame?(frame) }
-            append(sampleBuffer, time: time, to: videoInput, video: true)
-            if failure == nil, lastVideoSample != nil, let origin = timeline.origin {
-                startWaiters.forEach { $0.resume(returning: origin) }
-                startWaiters.removeAll()
-            }
+            // a still screen sends nothing new, so the latest frame is kept for the start
+            if startTime == nil { heldFrame = sampleBuffer } else { consumeFrame(sampleBuffer, at: hostTime) }
         case .audio:
             if let input = audioInput { appendAudio(sampleBuffer, to: input) }
         case .microphone:
@@ -195,6 +191,20 @@ final class RecordingWriter: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptu
                 if timeline.presentationTime(for: hostTime) != nil { updateAudioLevel(sampleBuffer, at: hostTime) }
             }
         @unknown default: break
+        }
+    }
+
+    private func consumeFrame(_ sample: CMSampleBuffer, at hostTime: Double) {
+        if timeline.origin == nil {
+            guard writer.startWriting() else { fail(writer.error ?? GlintError.message("The recording couldn’t be started.")); return }
+            writer.startSession(atSourceTime: .zero)
+            timeline.origin = hostTime
+        }
+        guard let time = timeline.presentationTime(for: hostTime) else { return }
+        append(sample, time: time, to: videoInput, video: true)
+        if failure == nil, lastVideoSample != nil, let origin = timeline.origin {
+            startWaiters.forEach { $0.resume(returning: origin) }
+            startWaiters.removeAll()
         }
     }
 

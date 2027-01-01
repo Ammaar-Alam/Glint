@@ -287,6 +287,44 @@ final class VideoTests: XCTestCase {
         XCTAssertNotEqual(all, moved)
     }
 
+    func testKeysFadeInOnceAndPushOnEveryPress() throws {
+        let keys = [VideoKeystroke(time: 1, text: "⌘"), VideoKeystroke(time: 1.5, text: "⌘C"), VideoKeystroke(time: 9, text: "⌘V")]
+        func look(_ time: Double) throws -> VideoKeystroke.Look { try XCTUnwrap(keys.shown(at: time, onlyShortcuts: true)) }
+        XCTAssertLessThan(try look(1.01).opacity, 0.5)
+        XCTAssertEqual(try look(1.3).opacity, 1)
+        XCTAssertEqual(try look(1.3).scale, 1)
+        // a key taking over from another never blinks
+        XCTAssertEqual(try look(1.5).opacity, 1)
+        XCTAssertEqual(try look(1.5).scale, 0.9)
+        XCTAssertLessThan(try look(9.01).opacity, 0.5)
+    }
+
+    func testHeldKeyStaysUntilReleased() throws {
+        let old = try JSONDecoder().decode(VideoKeystroke.self, from: Data(#"{"time":1,"text":"⌘C","isShortcut":true}"#.utf8))
+        XCTAssertNil(old.releaseTime)
+        XCTAssertEqual(old.opacity(at: 2), 1)
+        XCTAssertEqual(old.opacity(at: 3), 0)
+        let held = VideoKeystroke(time: 1, text: "⌥", releaseTime: 6)
+        XCTAssertEqual(held.opacity(at: 0.9), 0)
+        XCTAssertEqual(held.opacity(at: 7), 1)
+        XCTAssertEqual(held.opacity(at: 8), 0)
+
+        var project = VideoProject(duration: 9, width: 100, height: 60)
+        project.keystrokes = [held]
+        XCTAssertNoThrow(try project.validated())
+        XCTAssertEqual(VideoActivity(project: project).cursorOpacity(at: 1, edits: project.edits), 1)
+        project.keystrokes[0].releaseTime = 0.5
+        XCTAssertThrowsError(try project.validated())
+    }
+
+    func testNewRecordingsKeepKeysReadable() {
+        // 45 points on a laptop screen, capped for a short strip
+        let screen = CGSize(width: 1512, height: 982)
+        XCTAssertEqual(KeyLabel.scale(for: screen) * KeyLabel.fontSize * 1512 / 1920, 45, accuracy: 0.001)
+        XCTAssertLessThan(KeyLabel.scale(for: CGSize(width: 1512, height: 100)) * KeyLabel.fontSize * 1512 / 1920, 13)
+        XCTAssertEqual(KeyLabel.scale(for: CGSize(width: 200, height: 200)), KeyLabel.scales.upperBound)
+    }
+
     func testProjectRoundTripAndUntrustedPaths() throws {
         let directory = try Self.directory()
         defer { try? FileManager.default.removeItem(at: directory) }

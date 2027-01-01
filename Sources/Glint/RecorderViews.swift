@@ -5,20 +5,28 @@ import SwiftUI
 // what goes into a recording as one row of small named switches
 struct RecordingBarControls: View {
     @Binding var options: RecordingOptions
+    @State private var microphones: [Device] = []
+    @State private var cameras: [Device] = []
 
     var body: some View {
         HStack(spacing: 2) {
             toggle("Audio", help: "Record system audio", on: "speaker.wave.2.fill", off: "speaker.slash", isOn: $options.capturesSystemAudio)
             toggle("Mic", help: "Record the microphone, right-click to choose one", on: "mic.fill", off: "mic.slash", isOn: $options.capturesMicrophone)
-                .contextMenu { devices(Self.microphones, selection: \.microphoneDeviceID, enabled: \.capturesMicrophone) }
+                .contextMenu { devices(microphones, selection: \.microphoneDeviceID, enabled: \.capturesMicrophone) }
             toggle("Camera", help: "Show your camera, right-click to choose one", on: "video.fill", off: "video.slash", isOn: $options.capturesCamera)
-                .contextMenu { devices(Self.cameras, selection: \.cameraDeviceID, enabled: \.capturesCamera) }
+                .contextMenu { devices(cameras, selection: \.cameraDeviceID, enabled: \.capturesCamera) }
             BarDivider()
             toggle("Cursor", help: "Show the pointer", on: "cursorarrow", off: "cursorarrow.slash", isOn: $options.showsCursor)
             toggle("Clicks", help: "Highlight clicks", on: "cursorarrow.click.2", off: "cursorarrow.click", isOn: $options.showsClicks)
             toggle("Keys", help: "Show keys you press, right-click for shortcuts only", on: "keyboard.fill", off: "keyboard", isOn: $options.showsKeystrokes)
                 .contextMenu { Toggle("Only Shortcuts", isOn: $options.keystrokesOnlyShortcuts) }
-            toggle("Hide Icons", help: "Hide desktop icons while recording", on: "eye.slash", off: "eye.slash", isOn: $options.hideDesktop)
+            toggle("Hide Icons", help: "Hide desktop icons while recording", on: "eye.slash", off: "eye", isOn: $options.hideDesktop)
+        }
+        // the first lookup wakes the whole audio system, far too slow to do while drawing
+        .task {
+            (microphones, cameras) = await Task.detached(priority: .userInitiated) {
+                (Device.connected([.microphone, .external], media: .audio), Device.connected([.builtInWideAngleCamera, .external, .continuityCamera], media: .video))
+            }.value
         }
     }
 
@@ -31,10 +39,11 @@ struct RecordingBarControls: View {
                     .frame(height: 16)
                 Text(title).font(.system(size: 10, weight: .medium)).lineLimit(1).minimumScaleFactor(0.85)
             }
-            .foregroundStyle(isOn.wrappedValue ? Color.glint : Color.secondary)
+            .foregroundStyle(Color.primary.opacity(isOn.wrappedValue ? 1 : 0.4))
             .frame(maxWidth: .infinity)
+            .animation(.easeOut(duration: 0.15), value: isOn.wrappedValue)
         }
-        .buttonStyle(ToolButtonStyle(selected: isOn.wrappedValue, size: CGSize(width: 0, height: 40)))
+        .buttonStyle(ToolButtonStyle(size: CGSize(width: 0, height: 40)))
         .help(help)
         .accessibilityLabel(help)
         .accessibilityValue(isOn.wrappedValue ? "On" : "Off")
@@ -42,23 +51,25 @@ struct RecordingBarControls: View {
 
     // right click picks the device, choosing one also turns the input on
     @ViewBuilder
-    private func devices(_ list: [AVCaptureDevice], selection: WritableKeyPath<RecordingOptions, String?>, enabled: WritableKeyPath<RecordingOptions, Bool>) -> some View {
-        ForEach([nil] + list.map(Optional.some), id: \.?.uniqueID) { device in
+    private func devices(_ list: [Device], selection: WritableKeyPath<RecordingOptions, String?>, enabled: WritableKeyPath<RecordingOptions, Bool>) -> some View {
+        ForEach([nil] + list.map(Optional.some), id: \.?.id) { device in
             Button {
-                options[keyPath: selection] = device?.uniqueID
+                options[keyPath: selection] = device?.id
                 options[keyPath: enabled] = true
             } label: {
-                if options[keyPath: selection] == device?.uniqueID { Label(device?.localizedName ?? "System Default", systemImage: "checkmark") }
-                else { Text(device?.localizedName ?? "System Default") }
+                if options[keyPath: selection] == device?.id { Label(device?.name ?? "System Default", systemImage: "checkmark") }
+                else { Text(device?.name ?? "System Default") }
             }
         }
     }
 
-    private static var microphones: [AVCaptureDevice] {
-        AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified).devices
-    }
-    private static var cameras: [AVCaptureDevice] {
-        AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera], mediaType: .video, position: .unspecified).devices
+    private struct Device: Sendable {
+        let id: String
+        let name: String
+
+        nonisolated static func connected(_ types: [AVCaptureDevice.DeviceType], media: AVMediaType) -> [Device] {
+            AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: media, position: .unspecified).devices.map { Device(id: $0.uniqueID, name: $0.localizedName) }
+        }
     }
 }
 
@@ -66,8 +77,11 @@ struct RecordingBarControls: View {
 protocol RecordingStatus: AnyObject {
     var state: RecordingState { get }
     var elapsed: TimeInterval { get }
-    var countdownRemaining: Int { get }
+    var counting: Bool { get }
     var microphoneLevel: Double { get }
+    var captureRect: CGRect { get }
+    var clicks: [VideoClick] { get }
+    var keys: KeystrokeLog { get }
 }
 
 extension RecordingController: RecordingStatus {}
@@ -83,7 +97,6 @@ struct RecordingControls: View {
     let onRestart: () -> Void
     let onDelete: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pulse = false
 
     var body: some View {
         HStack(spacing: 2) {
@@ -91,7 +104,7 @@ struct RecordingControls: View {
                 ProgressView().controlSize(.small).padding(.leading, 8)
                 Text("Saving").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary).padding(.horizontal, 8)
             } else if recorder.state == .preparing || recorder.state == .idle {
-                status(recorder.countdownRemaining > 0 ? "\(recorder.countdownRemaining)" : nil)
+                status(nil)
                 tool("xmark", help: "Cancel", action: onCancel)
             } else {
                 status(AppDelegate.duration(recorder.elapsed))
@@ -105,7 +118,7 @@ struct RecordingControls: View {
                         .frame(width: 28, height: 28)
                         .background(Circle().fill(Color.red))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressButtonStyle())
                 .help("Stop")
                 .accessibilityLabel("Stop")
                 .padding(.leading, 4)
@@ -113,12 +126,15 @@ struct RecordingControls: View {
         }
         .padding(.horizontal, 6)
         .frame(height: 40)
-        .background { Capsule().fill(Color.white).shadow(color: .black.opacity(0.2), radius: 12, y: 3) }
-        .overlay(Capsule().strokeBorder(Color.black.opacity(0.08)))
+        .clipShape(Capsule())
+        .glassEffect(in: Capsule())
+        // the countdown has its own cancel
+        .opacity(recorder.counting ? 0 : 1)
+        .animation(recorder.counting ? nil : .easeOut(duration: 0.2), value: recorder.counting)
         .animation(.snappy(duration: 0.22), value: recorder.state)
+        .animation(.snappy(duration: 0.22), value: saving)
         .fixedSize()
         .padding(16)
-        .onAppear { pulse = !reduceMotion }
     }
 
     private func status(_ text: String?) -> some View {
@@ -126,8 +142,8 @@ struct RecordingControls: View {
             Circle()
                 .fill(recorder.state == .paused ? Color.secondary : Color.red)
                 .frame(width: 8, height: 8)
-                .opacity(recorder.state == .recording && pulse ? 0.35 : 1)
-                .animation(recorder.state == .recording && pulse ? .easeInOut(duration: 0.9).repeatForever() : .default, value: pulse)
+                // breathes with the recorder's clock, a repeating animation here keeps a whole core busy
+                .opacity(recorder.state == .recording && !reduceMotion ? 0.7 + 0.3 * cos(recorder.elapsed * 3.5) : 1)
             if let text {
                 Text(text)
                     .font(.system(size: 13, weight: .semibold).monospacedDigit())
@@ -149,7 +165,7 @@ struct RecordingControls: View {
             Image(systemName: "mic.fill").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
             ZStack(alignment: .bottom) {
                 Capsule().fill(Color.primary.opacity(0.14))
-                Capsule().fill(Color.green).frame(height: max(2, 14 * min(1, recorder.microphoneLevel)))
+                Capsule().fill(Color.primary).frame(height: max(2, 14 * min(1, recorder.microphoneLevel)))
             }
             .frame(width: 3, height: 14)
         }
@@ -160,7 +176,7 @@ struct RecordingControls: View {
     }
 
     private func tool(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Image(systemName: symbol) }
+        Button(action: action) { Image(systemName: symbol).contentTransition(.symbolEffect(.replace)) }
             .buttonStyle(ToolButtonStyle())
             .help(help)
             .accessibilityLabel(help)
@@ -168,34 +184,91 @@ struct RecordingControls: View {
 }
 
 // the recorded area stays lit with an outline while the rest dims
+// everything here is in global top-left coordinates, moved to the panel's screen
 struct RecordingFrame: View {
     let recorder: any RecordingStatus
-    // in the panel's top-left coordinates, nil for the whole display
+    let options: RecordingOptions
+    let screen: CGRect
+    // nil for screens and windows, which get no outline
     let area: CGRect?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let controls: CGRect
 
     var body: some View {
-        GeometryReader { proxy in
-            let hole = area ?? CGRect(origin: .zero, size: proxy.size)
-            let counting = recorder.countdownRemaining > 0
-            ZStack {
-                // everything outside the recording stays dimmed, a little deeper while counting down
+        ZStack {
+            if let area {
+                let hole = area.offsetBy(dx: -screen.minX, dy: -screen.minY)
                 Path { path in
-                    path.addRect(CGRect(origin: .zero, size: proxy.size))
+                    path.addRect(CGRect(origin: .zero, size: screen.size))
                     path.addRect(hole)
                 }
-                .fill(Color.black.opacity(area == nil ? 0 : counting ? 0.4 : 0.25), style: FillStyle(eoFill: true))
-                if area != nil {
-                    Rectangle()
-                        .strokeBorder(Color.white, lineWidth: 1.5)
-                        .shadow(color: .black.opacity(0.35), radius: 2)
-                        .frame(width: hole.width + 3, height: hole.height + 3)
-                        .position(x: hole.midX, y: hole.midY)
-                }
+                .fill(Color.black.opacity(0.25), style: FillStyle(eoFill: true))
+                Rectangle()
+                    .strokeBorder(Color.white, lineWidth: 1.5)
+                    .shadow(color: .black.opacity(0.35), radius: 2)
+                    .frame(width: hole.width + 3, height: hole.height + 3)
+                    .position(x: hole.midX, y: hole.midY)
             }
-            .animation(.easeOut(duration: 0.3), value: recorder.countdownRemaining)
+            RecordingInput(recorder: recorder, options: options, screen: screen, controls: controls)
         }
+        .frame(width: screen.width, height: screen.height)
         .ignoresSafeArea()
     }
 }
 
+// clicks and keys as they happen, where and when the finished video shows them
+private struct RecordingInput: View {
+    let recorder: any RecordingStatus
+    let options: RecordingOptions
+    let screen: CGRect
+    let controls: CGRect
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let area = recorder.captureRect.offsetBy(dx: -screen.minX, dy: -screen.minY)
+        let unit = max(area.width, area.height) / 1920
+        ZStack {
+            if recorder.state == .recording {
+                if options.showsClicks {
+                    // a click lasts half a second, so only the latest few can still be showing
+                    ForEach(Array(recorder.clicks.suffix(8).enumerated()), id: \.offset) { _, click in
+                        if let progress = click.ringProgress(at: recorder.elapsed) { ring(click, progress: progress, area: area, unit: unit) }
+                    }
+                }
+                if let key = recorder.keys.shown(at: recorder.elapsed, onlyShortcuts: options.keystrokesOnlyShortcuts) {
+                    label(key, area: area, scale: KeyLabel.scale(for: area.size) * unit)
+                }
+            }
+        }
+        .frame(width: screen.width, height: screen.height)
+        .animation(.easeOut(duration: 0.15), value: recorder.state)
+    }
+
+    private func ring(_ click: VideoClick, progress: Double, area: CGRect, unit: Double) -> some View {
+        let radius = VideoClick.ringRadius(progress) * VideoClick.size(for: area.size) * unit
+        return Circle()
+            .stroke(Color(nsColor: VideoEdits().clickColor.nsColor), lineWidth: max(4, 3 * unit))
+            .frame(width: radius * 2, height: radius * 2)
+            .opacity(1 - progress)
+            .position(x: area.minX + click.position.x * area.width, y: area.minY + click.position.y * area.height)
+    }
+
+    private func label(_ key: VideoKeystroke.Look, area: CGRect, scale: Double) -> some View {
+        let height = KeyLabel.height * scale
+        var bottom = area.maxY - area.height * KeyLabel.inset
+        // steps above the recording controls when they sit inside the recorded area
+        let bar = controls.offsetBy(dx: -screen.minX, dy: -screen.minY)
+        if bar.intersects(CGRect(x: area.minX, y: bottom - height, width: area.width, height: height)) { bottom = bar.minY }
+        return Text(key.text)
+            .font(.custom(KeyLabel.font, fixedSize: KeyLabel.fontSize * scale))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .minimumScaleFactor(0.4)
+            .padding(.horizontal, KeyLabel.sidePadding * scale)
+            .frame(height: height)
+            .background(Color(white: 0.07, opacity: 0.9), in: RoundedRectangle(cornerRadius: KeyLabel.corner * scale))
+            .frame(maxWidth: area.width * 0.9)
+            .scaleEffect(reduceMotion ? 1 : key.scale)
+            .opacity(key.opacity)
+            .position(x: area.midX, y: bottom - height / 2)
+    }
+}
