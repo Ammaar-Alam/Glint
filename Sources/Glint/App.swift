@@ -725,23 +725,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func showOnboarding() {
         // starts over at whatever is missing now
-        if onboardingWindow?.isVisible != true {
-            let window = makeWindow(title: "Welcome to Glint", size: NSSize(width: 440, height: 400), root: OnboardingView(
-                allow: { [weak self] in self?.accessGuide.show($0) { [weak self] in self?.showOnboarding() } },
-                relaunch: { [weak self] in self?.relaunch() },
-                finish: { [weak self] in
-                    UserDefaults.standard.set(true, forKey: "onboarded")
-                    UserDefaults.standard.set(false, forKey: "screenAccessRequested")
-                    self?.onboardingWindow?.close()
-                    self?.onboardingWindow = nil
-                }))
-            window.styleMask.remove(.resizable)
-            window.styleMask.insert(.fullSizeContentView)
-            window.titlebarAppearsTransparent = true
-            window.titleVisibility = .hidden
-            onboardingWindow = window
-        }
-        onboardingWindow?.makeKeyAndOrderFront(nil)
+        let previous = onboardingWindow
+        accessGuide.close()
+        let window = makeWindow(title: "Welcome to Glint", size: NSSize(width: 440, height: 400), root: OnboardingView(
+            shortcut: shortcuts.shortcuts[.allInOne]?.label,
+            allow: { [weak self] in self?.accessGuide.show($0) { [weak self] in self?.showOnboarding() } },
+            skipKeys: { [weak self] in
+                // recordings go on without keys instead of asking every time
+                UserDefaults.standard.set(false, forKey: "record.keys")
+                self?.accessGuide.close()
+            },
+            relaunch: { [weak self] in self?.relaunch() },
+            finish: { [weak self] in
+                UserDefaults.standard.set(true, forKey: "onboarded")
+                UserDefaults.standard.set(false, forKey: "screenAccessRequested")
+                self?.onboardingWindow?.close()
+                self?.onboardingWindow = nil
+            }))
+        window.styleMask.remove(.resizable)
+        window.styleMask.insert(.fullSizeContentView)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        onboardingWindow = window
+        window.makeKeyAndOrderFront(nil)
+        previous?.close()
         NSApp.activate(ignoringOtherApps: true)
     }
 

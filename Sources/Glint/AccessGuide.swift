@@ -86,11 +86,11 @@ final class AccessGuide {
                        y: max(window.minY - size.height - 10, screen.minY + 10))
     }
 
-    // window positions are readable without any permission
+    // nil while another app is in front, window positions are readable without any permission
     private static func settingsFrame() -> CGRect? {
-        guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: settings).first?.processIdentifier,
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: settings).first, app.isActive,
               let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
-              let window = windows.first(where: { $0[kCGWindowOwnerPID as String] as? pid_t == pid && $0[kCGWindowLayer as String] as? Int == 0 }),
+              let window = windows.first(where: { $0[kCGWindowOwnerPID as String] as? pid_t == app.processIdentifier && $0[kCGWindowLayer as String] as? Int == 0 }),
               let bounds = window[kCGWindowBounds as String] as? NSDictionary,
               let frame = CGRect(dictionaryRepresentation: bounds) else { return nil }
         return CaptureGeometry.cocoaRect(fromQuartz: frame, primaryHeight: CGDisplayBounds(CGMainDisplayID()).height)

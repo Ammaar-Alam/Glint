@@ -24,7 +24,9 @@ struct OnboardingView: View {
     }
 
     @State var step = Step.next()
+    let shortcut: String?
     let allow: (Access) -> Void
+    let skipKeys: () -> Void
     let relaunch: () -> Void
     let finish: () -> Void
     // survives the relaunch macOS needs before a new screen grant applies
@@ -71,7 +73,7 @@ struct OnboardingView: View {
         case .screen: AreaDemo()
         case .accessibility: KeysDemo(keys: ["⌘C", "⌥", "⇧⌘Z"])
         case .shortcuts: KeysDemo(keys: ["⇧⌘3", "⇧⌘4", "⇧⌘5"])
-        case .ready: if Step.shortcuts.isDone { KeysDemo(keys: ["⇧⌘5"]) } else { AreaDemo() }
+        case .ready: if let workingShortcut { KeysDemo(keys: [workingShortcut]) } else { AreaDemo() }
         }
     }
 
@@ -84,7 +86,11 @@ struct OnboardingView: View {
                 allow(.screen)
             }
         case .accessibility:
-            Button("Skip", action: advance).buttonStyle(SecondaryButtonStyle())
+            Button("Skip") {
+                skipKeys()
+                advance()
+            }
+            .buttonStyle(SecondaryButtonStyle())
             primary("Allow Access") { allow(.accessibility) }
         case .shortcuts:
             Button("Skip", action: advance).buttonStyle(SecondaryButtonStyle())
@@ -99,6 +105,9 @@ struct OnboardingView: View {
     }
 
     private func advance() { step = .next(after: step) }
+
+    // nil while macOS can still answer it first
+    private var workingShortcut: String? { Step.shortcuts.isDone ? shortcut : nil }
 
     private var title: String {
         switch step {
@@ -121,7 +130,7 @@ struct OnboardingView: View {
         case .shortcuts:
             return "macOS answers these first. Turn off Screenshots in Keyboard Shortcuts, and they open Glint."
         case .ready:
-            return Step.shortcuts.isDone ? "Press ⇧⌘5 to capture or record anything." : "Glint is in your menu bar, ready to capture or record anything."
+            return workingShortcut.map { "Press \($0) to capture or record anything." } ?? "Glint is in your menu bar, ready to capture or record anything."
         }
     }
 }
