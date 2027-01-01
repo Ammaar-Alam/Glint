@@ -91,7 +91,7 @@ enum VideoGeometry {
 
 struct VideoActivity {
     let mouse: [Double]
-    let typing: [Double]
+    let typing: [VideoKeystroke]
 
     init(project: VideoProject) {
         var movements: [Double] = []
@@ -106,13 +106,14 @@ struct VideoActivity {
             previous = sample
         }
         mouse = (movements + project.clicks.map(\.time)).sorted()
-        typing = project.keystrokes.filter { !$0.isShortcut }.map(\.time)
+        // shift held on its own types nothing
+        typing = project.keystrokes.filter { !$0.isShortcut && $0.text != KeystrokeLog.symbols(.shift) }
     }
 
     func cursorOpacity(at time: Double, edits: VideoEdits) -> Double {
         let lastMouse = VideoGeometry.lastIndex(in: mouse, at: time, timestamp: { $0 }).map { mouse[$0] } ?? 0
         var opacity = edits.cursorHideWhenStationary ? min(1, max(0, (1.8 - (time - lastMouse)) / 0.3)) : 1
-        if edits.cursorHideWhileTyping, let key = VideoGeometry.lastIndex(in: typing, at: time, timestamp: { $0 }).map({ typing[$0] }), key > lastMouse {
+        if edits.cursorHideWhileTyping, let key = VideoGeometry.lastIndex(in: typing, at: time, timestamp: \.time).map({ min(time, typing[$0].releaseTime ?? typing[$0].time) }), key > lastMouse {
             opacity = min(opacity, min(1, max(0, (time - key - 1) / 0.2)))
         }
         return opacity
@@ -218,11 +219,11 @@ final class VideoFrameRenderer {
                     y: rect.midY - (point.y - zoom.center.y) * rect.height * zoom.scale)
         }
         if screenVisible && edits.showsClicks {
-            for click in project.clicks where sourceTime >= click.time && sourceTime < click.time + 0.55 {
-                let progress = (sourceTime - click.time) / 0.55
+            for click in project.clicks {
+                guard let progress = click.ringProgress(at: sourceTime) else { continue }
                 let center = position(click.position)
                 guard rect.contains(center) else { continue }
-                let r = (edits.clickAnimated ? 12 + progress * 22 : 22) * unit * min(3, max(0.25, edits.clickSize))
+                let r = (edits.clickAnimated ? VideoClick.ringRadius(progress) : 22) * unit * min(3, max(0.25, edits.clickSize))
                 let opacity = edits.clickAnimated ? 1 - progress : min(1, (1 - progress) * 3)
                 let image = ring(radius: r, color: edits.clickColor, opacity: opacity, lineWidth: 3 * unit, filled: edits.clickFilled)
                 result = image.transformed(by: CGAffineTransform(translationX: center.x - image.extent.width / 2, y: center.y - image.extent.height / 2)).cropped(to: rect).composited(over: result)
@@ -251,9 +252,9 @@ final class VideoFrameRenderer {
             }
             result = composite(fit(camera, into: cameraRect, fill: true), in: cameraRect, radius: edits.cameraFullScreen ? 0 : cameraRadius, shadow: edits.cameraFullScreen ? 0 : 12 * unit, onto: result)
         }
-        if edits.showsKeystrokes, let last = project.keystrokes.last(where: { $0.time <= sourceTime && sourceTime - $0.time < 2 && (!edits.keystrokesOnlyShortcuts || $0.isShortcut) }) {
-            let opacity = min(1, (2 - (sourceTime - last.time)) / 0.25)
-            var label = textImage(last.text, scale: max(0.5, min(2, edits.keystrokeScale)) * unit, style: edits.keystrokeStyle)
+        if edits.showsKeystrokes, let last = project.keystrokes.shown(at: sourceTime, onlyShortcuts: edits.keystrokesOnlyShortcuts) {
+            let scale = min(KeyLabel.scales.upperBound, max(KeyLabel.scales.lowerBound, edits.keystrokeScale))
+            var label = textImage(last.text, scale: scale * unit, style: edits.keystrokeStyle)
             let fit = min(1, size.width * 0.9 / label.extent.width)
             label = label.transformed(by: CGAffineTransform(scaleX: fit, y: fit))
             let inset = size.width * 0.04
@@ -264,9 +265,10 @@ final class VideoFrameRenderer {
             case .bottomRight, .topRight: x = size.width - label.extent.width - inset
             }
             let top = [.topLeft, .top, .topRight].contains(edits.keystrokePosition)
-            let y = top ? size.height * 0.945 - label.extent.height : size.height * 0.055
-            let visible = label.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: opacity)])
-            result = visible.transformed(by: CGAffineTransform(translationX: x, y: y)).composited(over: result)
+            let y = top ? size.height * (1 - KeyLabel.inset) - label.extent.height : size.height * KeyLabel.inset
+            let visible = label.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: last.opacity)])
+            let push = CGAffineTransform(translationX: x + label.extent.width * (1 - last.scale) / 2, y: y + label.extent.height * (1 - last.scale) / 2).scaledBy(x: last.scale, y: last.scale)
+            result = visible.transformed(by: push).composited(over: result)
         }
         return result.cropped(to: bounds)
     }
@@ -345,19 +347,19 @@ final class VideoFrameRenderer {
     private func textImage(_ text: String, scale: Double, style: VideoKeyStyle) -> CIImage {
         let key = "\(text)-\(Int(scale * 100))-\(style.rawValue)"
         if let image = textCache[key] { return image }
-        let font = CTFontCreateWithName("HelveticaNeue-Medium" as CFString, 24 * scale, nil)
+        let font = CTFontCreateWithName(KeyLabel.font as CFString, KeyLabel.fontSize * scale, nil)
         let attributed = NSAttributedString(string: String(text.prefix(80)), attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font,
                                                                                         NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: style == .light ? 0.07 : 1, alpha: 1)])
         let line = CTLineCreateWithAttributedString(attributed)
         let lineBounds = CTLineGetBoundsWithOptions(line, [.useGlyphPathBounds])
-        let size = CGSize(width: ceil(lineBounds.width + 34 * scale), height: ceil(52 * scale))
+        let size = CGSize(width: ceil(lineBounds.width + 2 * KeyLabel.sidePadding * scale), height: ceil(KeyLabel.height * scale))
         let image = bitmap(size: size) { context in
             if style != .plain {
                 context.setFillColor(CGColor(gray: style == .light ? 0.96 : 0.07, alpha: 0.9))
-                context.addPath(CGPath(roundedRect: CGRect(origin: .zero, size: size), cornerWidth: 12 * scale, cornerHeight: 12 * scale, transform: nil))
+                context.addPath(CGPath(roundedRect: CGRect(origin: .zero, size: size), cornerWidth: KeyLabel.corner * scale, cornerHeight: KeyLabel.corner * scale, transform: nil))
                 context.fillPath()
             } else { context.setShadow(offset: CGSize(width: 0, height: -1), blur: 3 * scale, color: CGColor(gray: 0, alpha: 0.8)) }
-            context.textPosition = CGPoint(x: 17 * scale - lineBounds.minX, y: (size.height - lineBounds.height) / 2 - lineBounds.minY)
+            context.textPosition = CGPoint(x: KeyLabel.sidePadding * scale - lineBounds.minX, y: (size.height - lineBounds.height) / 2 - lineBounds.minY)
             CTLineDraw(line, context)
         }
         if textCache.count > 60 { textCache.removeAll(keepingCapacity: true) }

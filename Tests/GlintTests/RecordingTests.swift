@@ -11,7 +11,7 @@ final class RecordingTests: XCTestCase {
         let writer = try RecordingWriter(directory: directory, width: 64, height: 64, options: RecordingOptions())
         writer.onFailure = { error in XCTFail("Recording stopped early: \(error.localizedDescription)") }
         try await Self.enqueue(writer, type: .screen) { try Self.frame(at: 100) }
-        _ = try await writer.waitForFirstFrame()
+        _ = try await writer.start(at: 100)
         try await Self.enqueue(writer, type: .audio) { try Self.planarAudio(at: 99.95, sampleRate: 48000, channels: 2) }
         _ = try await writer.finish(at: 100.2)
         let tracks = try await AVURLAsset(url: directory.appendingPathComponent("screen.mov")).loadTracks(withMediaType: .audio)
@@ -128,6 +128,34 @@ final class RecordingTests: XCTestCase {
         XCTAssertEqual(RecordingController.outputSize(for: CGSize(width: 1, height: 1), scale: 1, maximumDimension: 1920), CGSize(width: 2, height: 2))
     }
 
+    func testRecordingStartsOnTimeFromAFrameCapturedEarlier() async throws {
+        let directory = try VideoTests.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try RecordingWriter(directory: directory, width: 64, height: 64, options: RecordingOptions())
+        writer.onFailure = { error in XCTFail("Recording stopped early: \(error.localizedDescription)") }
+        // a still screen sent its only frame during the countdown
+        try await Self.enqueue(writer, type: .screen) { try Self.frame(at: 100) }
+        try await Self.enqueue(writer, type: .audio) { try Self.audio(at: 101, sampleRate: 48000, channels: 2) }
+        let origin = try await writer.start(at: 103)
+        XCTAssertEqual(origin, 103, accuracy: 0.001)
+        // drawn just before the start and delivered just after it
+        try await Self.enqueue(writer, type: .screen) { try Self.frame(at: 102.99) }
+        try await Self.enqueue(writer, type: .screen) { try Self.frame(at: 103) }
+        let result = try await writer.finish(at: 105)
+        XCTAssertEqual(result.duration, 2, accuracy: 0.001)
+        let asset = AVURLAsset(url: directory.appendingPathComponent("screen.mov"))
+        let duration = try await asset.load(.duration).seconds
+        XCTAssertEqual(duration, 2, accuracy: 0.05)
+        let first = try await AVAssetImageGenerator(asset: asset).image(at: .zero)
+        XCTAssertEqual(first.actualTime.seconds, 0, accuracy: 0.05)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let reader = try AVAssetReader(asset: asset), frames = AVAssetReaderTrackOutput(track: try XCTUnwrap(tracks.first), outputSettings: nil)
+        reader.add(frames); reader.startReading()
+        var times: [Double] = []
+        while let sample = frames.copyNextSampleBuffer() { if sample.numSamples > 0 { times.append(sample.presentationTimeStamp.seconds) } }
+        XCTAssertEqual(times.sorted().prefix(3).map { ($0 * 600).rounded() }, [0, 1, 2])
+    }
+
     func testWriterEncodesSeparateAudioTracksAndHoldsFinalFrame() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Glint-recording-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -136,7 +164,7 @@ final class RecordingTests: XCTestCase {
         let writer = try RecordingWriter(directory: directory, width: 64, height: 64, options: options)
         writer.onFailure = { error in XCTFail("Recording stopped early: \(error.localizedDescription)") }
         try await Self.enqueue(writer, type: .screen) { try Self.frame(at: 100) }
-        let origin = try await writer.waitForFirstFrame()
+        let origin = try await writer.start(at: 100)
         XCTAssertEqual(origin, 100, accuracy: 0.001)
         try await Self.enqueue(writer, type: .audio) { try Self.audio(at: 100.1, sampleRate: 48000, channels: 2) }
         try await Self.enqueue(writer, type: .microphone) { try Self.audio(at: 100.1, sampleRate: 44100, channels: 1) }
@@ -257,5 +285,74 @@ final class RecordingTests: XCTestCase {
             sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &sample) == noErr,
               let sample else { throw GlintError.message("Couldn’t create the audio test sample.") }
         return sample
+    }
+
+    func testModifiersHeldAloneAreRecorded() {
+        var log = KeystrokeLog()
+        log.change(to: .option, pressedAt: 1, releasedAt: 1)
+        XCTAssertEqual(log.shown(at: 9, onlyShortcuts: true)?.text, "⌥")
+        XCTAssertTrue(log.entries.isEmpty)
+        log.change(to: [.option, .capsLock], pressedAt: 5, releasedAt: 5)
+        log.change(to: [], pressedAt: nil, releasedAt: 9)
+        XCTAssertEqual(log.entries, [.init(time: 1, text: "⌥", releaseTime: 9)])
+        XCTAssertEqual(log.shown(at: 10, onlyShortcuts: true)?.text, "⌥")
+        XCTAssertNil(log.shown(at: 11.1, onlyShortcuts: true))
+
+        // shift alone is typing, not a shortcut
+        log.change(to: .shift, pressedAt: 12, releasedAt: 12)
+        XCTAssertNil(log.shown(at: 12, onlyShortcuts: true))
+        XCTAssertEqual(log.shown(at: 12, onlyShortcuts: false)?.text, "⇧")
+    }
+
+    func testModifierUsedInAShortcutDoesNotReturn() {
+        var log = KeystrokeLog()
+        log.change(to: .command, pressedAt: 1, releasedAt: 1)
+        log.press("⌘C", modifiers: .command, at: 1.5)
+        XCTAssertEqual(log.shown(at: 1.6, onlyShortcuts: true)?.text, "⌘C")
+        XCTAssertNil(log.shown(at: 4, onlyShortcuts: true))
+        log.change(to: [], pressedAt: 5, releasedAt: 5)
+        XCTAssertEqual(log.entries.map(\.text), ["⌘", "⌘C"])
+    }
+
+    func testHeldKeyIsOnePress() {
+        var log = KeystrokeLog()
+        log.press("⌘Z", modifiers: .command, at: 1)
+        for step in 1...30 { log.press("⌘Z", modifiers: .command, at: 1 + Double(step) * 0.1, isRepeat: true) }
+        XCTAssertEqual(log.entries, [.init(time: 1, text: "⌘Z", releaseTime: 4)])
+        // pressing it again is a new press
+        log.press("⌘Z", modifiers: .command, at: 5)
+        XCTAssertEqual(log.entries.count, 2)
+    }
+
+    func testStopShortcutModifiersAreDropped() {
+        var log = KeystrokeLog()
+        log.change(to: .option, pressedAt: 1, releasedAt: 1)
+        log.change(to: [], pressedAt: 2, releasedAt: 2)
+        log.change(to: .command, pressedAt: 5, releasedAt: 5)
+        log.change(to: [.command, .shift], pressedAt: 5.1, releasedAt: 5.1)
+        var clicked = log
+        log.end(at: 6, stopShortcut: "⇧⌘R")
+        XCTAssertEqual(log.entries.map(\.text), ["⌥"])
+        // stopping with the mouse keeps what was held
+        clicked.end(at: 6, stopShortcut: nil)
+        XCTAssertEqual(clicked.entries.last, .init(time: 5.1, text: "⇧⌘", releaseTime: 6))
+    }
+
+    func testModifiersPressedWhileBlockedStayOut() {
+        var log = KeystrokeLog()
+        log.change(to: .control, pressedAt: nil, releasedAt: 3)
+        XCTAssertNil(log.shown(at: 3, onlyShortcuts: false))
+        log.change(to: [], pressedAt: 4, releasedAt: 4)
+        XCTAssertTrue(log.entries.isEmpty)
+    }
+
+    func testCountdownFinishesAndCancels() async {
+        let finished = await Countdown.run(seconds: 1, over: nil)
+        XCTAssertTrue(finished)
+        let running = Task { await Countdown.run(seconds: 5, over: nil) }
+        try? await Task.sleep(for: .milliseconds(200))
+        running.cancel()
+        let canceled = await running.value
+        XCTAssertFalse(canceled)
     }
 }

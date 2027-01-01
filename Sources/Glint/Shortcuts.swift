@@ -40,6 +40,11 @@ struct KeyboardShortcut: Codable, Equatable {
     // shift turns number keys into symbols, the label should still read 4 not $
     private static let digits: [UInt32: String] = [18: "1", 19: "2", 20: "3", 21: "4", 23: "5", 22: "6", 26: "7", 28: "8", 25: "9", 29: "0"]
 
+    func matches(_ event: NSEvent) -> Bool {
+        guard let pressed = Self.from(event) else { return false }
+        return pressed.keyCode == keyCode && pressed.modifiers == modifiers
+    }
+
     static func from(_ event: NSEvent) -> KeyboardShortcut? {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard !flags.intersection([.command, .control, .option]).isEmpty,
@@ -129,6 +134,36 @@ final class ShortcutManager {
             if result == noErr, let ref { refs.append(ref) }
             else { errors.append("\(action.title): \(shortcut.label) is already in use.") }
         }
+    }
+}
+
+// Escape for as long as this lives, whichever app is in front
+@MainActor
+final class EscapeKey {
+    nonisolated private static let signature: OSType = 0x474C4553
+    private var ref: EventHotKeyRef?
+    private var handler: EventHandlerRef?
+    private let action: () -> Void
+
+    init(action: @escaping () -> Void) {
+        self.action = action
+        var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
+            guard let event, let context else { return OSStatus(eventNotHandledErr) }
+            var identifier = EventHotKeyID()
+            guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &identifier) == noErr,
+                  identifier.signature == EscapeKey.signature else { return OSStatus(eventNotHandledErr) }
+            let key = Unmanaged<EscapeKey>.fromOpaque(context).takeUnretainedValue()
+            MainActor.assumeIsolated { key.action() }
+            return noErr
+        }, 1, &event, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature: Self.signature, id: 1), GetApplicationEventTarget(), 0, &ref)
+    }
+
+    func stop() {
+        if let ref { UnregisterEventHotKey(ref) }
+        if let handler { RemoveEventHandler(handler) }
+        ref = nil; handler = nil
     }
 }
 

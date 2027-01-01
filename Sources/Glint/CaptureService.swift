@@ -44,7 +44,7 @@ final class CaptureService {
     private(set) var isCapturing = false
     private let regionDefaultsKey = "lastCaptureRegion"
     // read late so the timer in the selection bar applies to this capture
-    private static var delay: TimeInterval { TimeInterval(UserDefaults.standard.integer(forKey: "captureDelay")) }
+    private static var delay: Int { UserDefaults.standard.integer(forKey: "captureDelay") }
 
     // recording opens the selection with the recording bar already showing
     func capture(_ mode: CaptureMode, recording: RecordingFormat? = nil) async throws -> CaptureResult? {
@@ -62,7 +62,7 @@ final class CaptureService {
         var frozenFrames: [FrozenDisplayFrame] = []
         var delayed = false
         if freezeScreen && needsSelector && mode != .window && mode != .scrolling && recording == nil {
-            guard await CaptureCountdown.wait(seconds: Self.delay) else { return nil }
+            guard await Countdown.run(seconds: Self.delay, over: nil) else { return nil }
             delayed = true
             for display in content.displays {
                 let image = try await CaptureFrame.region(display.frame, content: content, showsCursor: cursor, hideDesktop: hiddenDesktop)
@@ -101,7 +101,7 @@ final class CaptureService {
             selected = .region(rect, .previousArea)
         }
         if case .record(let target, let options) = selected { onRecord?(target, options); return nil }
-        if !delayed, !(await CaptureCountdown.wait(seconds: Self.delay)) { return nil }
+        if !delayed, !(await Countdown.run(seconds: Self.delay, over: selected.screenFrame)) { return nil }
         let image: CGImage
         let effectiveMode: CaptureMode
         switch selected {
@@ -236,48 +236,4 @@ enum CaptureFrame {
             return result
         }.value
     }
-}
-
-@MainActor
-private final class CaptureCountdown: NSObject {
-    private var cancelled = false
-    private var panel: NSPanel?
-
-    static func wait(seconds: TimeInterval) async -> Bool {
-        guard seconds.isFinite, seconds > 0 else { return !Task.isCancelled }
-        let countdown = CaptureCountdown()
-        return await countdown.run(seconds: min(seconds, 60))
-    }
-
-    private func run(seconds: TimeInterval) async -> Bool {
-        let panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 180, height: 120), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
-        self.panel = panel
-        panel.title = "Capture"
-        panel.level = .floating
-        panel.isReleasedWhenClosed = false
-        panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        let label = NSTextField(labelWithString: "")
-        label.font = .monospacedDigitSystemFont(ofSize: 34, weight: .medium)
-        label.alignment = .center
-        label.frame = CGRect(x: 20, y: 55, width: 140, height: 45)
-        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelCapture))
-        cancel.frame = CGRect(x: 45, y: 14, width: 90, height: 28)
-        cancel.keyEquivalent = "\u{1b}"
-        panel.contentView?.addSubview(label)
-        panel.contentView?.addSubview(cancel)
-        panel.center()
-        panel.orderFrontRegardless()
-        let end = Date().addingTimeInterval(seconds)
-        while !cancelled && !Task.isCancelled && Date() < end {
-            label.stringValue = String(max(1, Int(ceil(end.timeIntervalSinceNow))))
-            do { try await Task.sleep(for: .milliseconds(100)) } catch { cancelled = true }
-        }
-        panel.orderOut(nil)
-        panel.close()
-        self.panel = nil
-        return !cancelled && !Task.isCancelled
-    }
-
-    @objc private func cancelCapture() { cancelled = true }
 }

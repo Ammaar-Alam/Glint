@@ -47,6 +47,40 @@ enum Radius {
     static let panel: CGFloat = 16
 }
 
+extension View {
+    // gives under the pointer at once and eases back
+    func pressed(_ isPressed: Bool) -> some View {
+        scaleEffect(isPressed ? 0.95 : 1).animation(.easeOut(duration: isPressed ? 0.06 : 0.2), value: isPressed)
+    }
+
+    // one fill that slides to whichever choice is selected
+    func slidingSelection(_ selected: Bool, fill: Color, in namespace: Namespace.ID) -> some View {
+        background {
+            if selected {
+                RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(fill).matchedGeometryEffect(id: "selection", in: namespace)
+            }
+        }
+    }
+}
+
+// a button whose label is its whole look
+struct PressButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label.pressed(configuration.isPressed) }
+}
+
+extension NSPanel {
+    // floating panels fade in here, and macOS fades them out again once they are ordered out
+    func fadeIn(_ duration: TimeInterval = 0.2) {
+        animationBehavior = .utilityWindow
+        alphaValue = 0
+        orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            animator().alphaValue = 1
+        }
+    }
+}
+
 // icon-only toolbar button: quiet at rest, tinted when selected
 // a primary tint suits on/off toggles so the accent stays with the active tool
 struct ToolButtonStyle: ButtonStyle {
@@ -78,13 +112,15 @@ private struct ToolButtonLabel: View {
             .font(.system(size: 14, weight: .medium))
             // a zero width lets a labeled button size to its content
             .frame(width: size.width > 0 ? size.width : nil, height: size.height)
-            .foregroundStyle(selected ? (prominent ? Color.white : tint) : Color.primary.opacity(enabled ? 0.85 : 0.3))
+            .foregroundStyle(selected ? (prominent ? Color.white : tint) : Color.primary)
+            // separate from the color, animating between two colors blinks the label out
+            .opacity(selected ? 1 : enabled ? 0.85 : 0.3)
             .background(
                 RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .fill(selected ? (drawsSelection ? (prominent ? tint : tint.opacity(hovering ? 0.2 : 0.14)) : .clear) : Color.primary.opacity(hovering && enabled ? 0.08 : 0))
             )
             .contentShape(Rectangle())
-            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .pressed(configuration.isPressed)
             .animation(.easeOut(duration: 0.12), value: hovering)
             .onHover { hovering = $0 }
     }
@@ -100,6 +136,7 @@ struct PrimaryButtonStyle: ButtonStyle {
             .frame(height: 28)
             .background(Capsule().fill(Color.glint.opacity(configuration.isPressed ? 0.8 : 1)))
             .contentShape(Capsule())
+            .pressed(configuration.isPressed)
     }
 }
 
@@ -112,6 +149,7 @@ struct SecondaryButtonStyle: ButtonStyle {
             .frame(height: 28)
             .background(Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.14 : 0.08)))
             .contentShape(Capsule())
+            .pressed(configuration.isPressed)
     }
 }
 
@@ -318,7 +356,8 @@ private struct HUDButtonLabel: View {
             .overlay(Capsule().strokeBorder(Color.black.opacity(0.15), lineWidth: 0.5))
             .shadow(color: .black.opacity(0.25), radius: 1.5, y: 1)
             .contentShape(Capsule())
-            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .pressed(configuration.isPressed)
+            .animation(.easeOut(duration: 0.12), value: hovering)
             .onHover { hovering = $0 }
     }
 }
