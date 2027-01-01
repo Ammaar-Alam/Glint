@@ -91,7 +91,7 @@ enum VideoGeometry {
 
 struct VideoActivity {
     let mouse: [Double]
-    let typing: [Double]
+    let typing: [VideoKeystroke]
 
     init(project: VideoProject) {
         var movements: [Double] = []
@@ -106,13 +106,14 @@ struct VideoActivity {
             previous = sample
         }
         mouse = (movements + project.clicks.map(\.time)).sorted()
-        typing = project.keystrokes.filter { !$0.isShortcut && $0.releaseTime == nil }.map(\.time)
+        // shift held on its own types nothing
+        typing = project.keystrokes.filter { !$0.isShortcut && $0.text != KeystrokeLog.symbols(.shift) }
     }
 
     func cursorOpacity(at time: Double, edits: VideoEdits) -> Double {
         let lastMouse = VideoGeometry.lastIndex(in: mouse, at: time, timestamp: { $0 }).map { mouse[$0] } ?? 0
         var opacity = edits.cursorHideWhenStationary ? min(1, max(0, (1.8 - (time - lastMouse)) / 0.3)) : 1
-        if edits.cursorHideWhileTyping, let key = VideoGeometry.lastIndex(in: typing, at: time, timestamp: { $0 }).map({ typing[$0] }), key > lastMouse {
+        if edits.cursorHideWhileTyping, let key = VideoGeometry.lastIndex(in: typing, at: time, timestamp: \.time).map({ min(time, typing[$0].releaseTime ?? typing[$0].time) }), key > lastMouse {
             opacity = min(opacity, min(1, max(0, (time - key - 1) / 0.2)))
         }
         return opacity

@@ -312,7 +312,15 @@ final class VideoTests: XCTestCase {
         var project = VideoProject(duration: 9, width: 100, height: 60)
         project.keystrokes = [held]
         XCTAssertNoThrow(try project.validated())
-        XCTAssertEqual(VideoActivity(project: project).cursorOpacity(at: 1, edits: project.edits), 1)
+        project.edits.cursorHideWhileTyping = true
+        func cursor(_ key: VideoKeystroke, at time: Double) -> Double {
+            project.keystrokes = [key]
+            return VideoActivity(project: project).cursorOpacity(at: time, edits: project.edits)
+        }
+        // shift alone types nothing, a repeating key hides the cursor until it is let go
+        XCTAssertEqual(cursor(.init(time: 1, text: "⇧", isShortcut: false, releaseTime: 6), at: 5), 1)
+        XCTAssertEqual(cursor(.init(time: 1, text: "Delete", isShortcut: false, releaseTime: 6), at: 5), 0)
+        XCTAssertEqual(cursor(.init(time: 1, text: "Delete", isShortcut: false, releaseTime: 6), at: 7.5), 1)
         project.keystrokes[0].releaseTime = 0.5
         XCTAssertThrowsError(try project.validated())
     }

@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import ImageIO
+import ScreenCaptureKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -849,7 +850,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !restart { alert.buttons.first?.hasDestructiveAction = true }
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn, recorder.state == .recording || recorder.state == .paused else { return }
-        let options = recordingOptions, target = recordingTarget
+        let options = recordingOptions
+        var target = recordingTarget
         pendingWrites += 1
         Task {
             defer { pendingWrites -= 1 }
@@ -858,6 +860,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let url = try await recorder.stop()
                 try await Task.detached(priority: .utility) { try FileManager.default.removeItem(at: url) }.value
             } catch { showError(error); return }
+            // the window can have moved since it was picked
+            if restart, case .window(let window) = target,
+               let moved = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true).windows.first(where: { $0.windowID == window.windowID }) {
+                target = .window(moved)
+            }
             if restart, let target { startRecording(options, target: target) }
         }
     }

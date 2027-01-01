@@ -36,6 +36,7 @@ final class RecordingController {
     @ObservationIgnored private var cursorSamples: [VideoCursorSample] = []
     @ObservationIgnored private var lastCheckpoint = 0.0
     @ObservationIgnored private var preparationError: Error?
+    @ObservationIgnored private var canceled = false
     private let metadataQueue = DispatchQueue(label: "Glint.recording.metadata", qos: .utility)
 
     func start(options: RecordingOptions, target: CaptureSelection) async throws {
@@ -43,10 +44,10 @@ final class RecordingController {
         guard (1...120).contains(options.framesPerSecond), (320...7680).contains(options.maximumDimension),
               (0...10).contains(options.countdown) else { throw GlintError.message("Choose a supported recording quality and countdown.") }
         state = .preparing
-        elapsed = 0; microphoneLevel = 0; lastWarning = nil
+        elapsed = 0; counting = false; microphoneLevel = 0; lastWarning = nil
         self.options = options
         timeline = RecordingTimeline(); cursorSamples = []; clicks = []; keys = KeystrokeLog(); lastCheckpoint = 0
-        preparationError = nil
+        preparationError = nil; canceled = false
         do {
             guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
                 throw GlintError.message("Allow Glint in System Settings → Privacy & Security → Screen & System Audio Recording, then try again.")
@@ -88,11 +89,14 @@ final class RecordingController {
             output.onCameraStartTime = { [weak self] time in
                 Task { @MainActor in self?.project?.cameraStartTime = time; self?.project?.cameraFile = "camera.mov" }
             }
+            // nothing starts listening or watching after a cancel
+            if canceled { throw CancellationError() }
             if let camera = session.camera {
                 await Task.detached(priority: .userInitiated) { camera.startRunning() }.value
                 output.setCameraClock(camera.synchronizationClock)
                 guard camera.isRunning else { throw GlintError.message("The camera couldn’t be started. Check that another app isn’t using it.") }
             }
+            if canceled { throw CancellationError() }
             try await session.stream.startCapture()
             guard await countedDown else { throw CancellationError() }
             let origin = try await output.start(at: Self.hostTime)
@@ -115,8 +119,10 @@ final class RecordingController {
     }
 
     private func countDown(over area: CGRect) async -> Bool {
-        defer { counting = false }
-        return await Countdown.run(seconds: options.countdown, over: area)
+        let finished = await Countdown.run(seconds: options.countdown, over: area)
+        // the controls stay hidden when it was canceled
+        if finished { counting = false } else { canceled = true }
+        return finished
     }
 
     private struct Session {
