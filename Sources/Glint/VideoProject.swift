@@ -45,11 +45,15 @@ struct VideoKeystroke: Codable, Equatable, Sendable {
     var time: Double
     var text: String
     var isShortcut: Bool = true
-    // set for a key that was held down, the two seconds it shows for start there
+    // set for a key that was held down
     var releaseTime: Double?
 
+    var isModifiers: Bool { text.allSatisfy("⌃⌥⇧⌘".contains) }
+
+    // modifiers go as soon as they are let go, other keys stay two seconds to be read
     func opacity(at now: Double) -> Double {
-        now < time ? 0 : min(1, max(0, (2 - (now - (releaseTime ?? time))) / 0.25))
+        let since = now - (releaseTime ?? time)
+        return now < time ? 0 : min(1, max(0, isModifiers ? 1 - since / 0.1 : (2 - since) / 0.25))
     }
 
     // every press lands with a small push, and only fades in from what was still showing
@@ -68,7 +72,8 @@ struct VideoKeystroke: Codable, Equatable, Sendable {
 
 extension BidirectionalCollection where Element == VideoKeystroke {
     func shown(at now: Double, onlyShortcuts: Bool) -> VideoKeystroke.Look? {
-        guard let index = lastIndex(where: { $0.opacity(at: now) > 0 && (!onlyShortcuts || $0.isShortcut) }) else { return nil }
+        // only the newest key, an older one never comes back once it's gone
+        guard let index = lastIndex(where: { $0.time <= now && (!onlyShortcuts || $0.isShortcut) }), self[index].opacity(at: now) > 0 else { return nil }
         return self[index].look(at: now, after: self[..<index].last { !onlyShortcuts || $0.isShortcut })
     }
 }

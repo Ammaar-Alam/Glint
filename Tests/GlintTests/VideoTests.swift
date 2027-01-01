@@ -288,7 +288,7 @@ final class VideoTests: XCTestCase {
     }
 
     func testKeysFadeInOnceAndPushOnEveryPress() throws {
-        let keys = [VideoKeystroke(time: 1, text: "⌘"), VideoKeystroke(time: 1.5, text: "⌘C"), VideoKeystroke(time: 9, text: "⌘V")]
+        let keys = [VideoKeystroke(time: 1, text: "⌘", releaseTime: 1.5), VideoKeystroke(time: 1.5, text: "⌘C"), VideoKeystroke(time: 9, text: "⌘V")]
         func look(_ time: Double) throws -> VideoKeystroke.Look { try XCTUnwrap(keys.shown(at: time, onlyShortcuts: true)) }
         XCTAssertLessThan(try look(1.01).opacity, 0.5)
         XCTAssertEqual(try look(1.3).opacity, 1)
@@ -306,8 +306,15 @@ final class VideoTests: XCTestCase {
         XCTAssertEqual(old.opacity(at: 3), 0)
         let held = VideoKeystroke(time: 1, text: "⌥", releaseTime: 6)
         XCTAssertEqual(held.opacity(at: 0.9), 0)
-        XCTAssertEqual(held.opacity(at: 7), 1)
-        XCTAssertEqual(held.opacity(at: 8), 0)
+        XCTAssertEqual(held.opacity(at: 6), 1)
+        XCTAssertEqual(held.opacity(at: 6.1), 0, accuracy: 0.001)
+
+        // letting go for a moment shows, and an older shortcut stays gone
+        let keys = [VideoKeystroke(time: 1, text: "⌘C"), VideoKeystroke(time: 1.95, text: "⌥", releaseTime: 2.68), VideoKeystroke(time: 3.01, text: "⌥", releaseTime: 4.7)]
+        XCTAssertEqual(keys.shown(at: 2.6, onlyShortcuts: true)?.opacity, 1)
+        XCTAssertNil(keys.shown(at: 2.8, onlyShortcuts: true))
+        XCTAssertEqual(keys.shown(at: 3.2, onlyShortcuts: true)?.opacity, 1)
+        XCTAssertNil(keys.shown(at: 4.85, onlyShortcuts: true))
 
         var project = VideoProject(duration: 9, width: 100, height: 60)
         project.keystrokes = [held]
